@@ -1,0 +1,275 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+  runtime      = "nodejs"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model Project {
+  id          String   @id @default(cuid())
+  name        String
+  description String   @default("")
+  status      String   @default("ACTIVE") // DRAFT | ACTIVE | ARCHIVED
+  configJson  String   @default("{}")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  races       Race[]
+  tracks      Track[]
+  thumbnails  Thumbnail[]
+  mediaAssets MediaAsset[]
+
+  @@index([status])
+  @@index([updatedAt])
+}
+
+model Race {
+  id                String   @id @default(cuid())
+  projectId         String
+  trackId           String?
+  name              String
+  description       String   @default("")
+  raceType          String   @default("LAST_STANDING")
+  status            String   @default("DRAFT")
+  participantCount  Int      @default(0)
+  seed              String
+  simulationVersion String   @default("1.0.0")
+  configVersion     Int      @default(1)
+  configJson        String
+  configHash        String
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  project        Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  track          Track?            @relation(fields: [trackId], references: [id], onDelete: SetNull)
+  participants   RaceParticipant[]
+  simulationRuns SimulationRun[]
+  renderJobs     RenderJob[]
+  thumbnails     Thumbnail[]
+  videoExports   VideoExport[]
+
+  @@index([projectId])
+  @@index([projectId, status])
+}
+
+model Track {
+  id            String   @id @default(cuid())
+  projectId     String
+  name          String
+  description   String   @default("")
+  configVersion Int      @default(1)
+  configJson    String
+  configHash    String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  races   Race[]
+
+  @@index([projectId])
+}
+
+model Obstacle {
+  id                String   @id @default(cuid())
+  key               String   @unique
+  name              String
+  category          String
+  colliderType      String
+  difficulty        Int      @default(1)
+  defaultConfigJson String   @default("{}")
+  isBuiltIn         Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([category])
+}
+
+model RaceParticipant {
+  id                String  @id @default(cuid())
+  raceId            String
+  countryCode       String
+  displayName       String
+  seedIndex         Int
+  marbleSize        Float   @default(0.2)
+  marbleMass        Float   @default(1.0)
+  colorPrimary      String
+  colorSecondary    String?
+  appearanceJson    String  @default("{}")
+  startPositionJson String  @default("{}")
+  placement         Int?
+  eliminatedTick    Int?
+  isWinner          Boolean @default(false)
+
+  race Race @relation(fields: [raceId], references: [id], onDelete: Cascade)
+
+  @@unique([raceId, seedIndex])
+  @@index([raceId, placement])
+  @@index([countryCode])
+}
+
+model SimulationRun {
+  id                String    @id @default(cuid())
+  raceId            String
+  status            String    @default("QUEUED") // QUEUED | RUNNING | COMPLETED | FAILED
+  seed              String
+  simulationVersion String
+  configHash        String
+  fixedTimestep     Float     @default(0.0166666667)
+  frameCount        Int?
+  durationTicks     Int?
+  tracePath         String?
+  eventsPath        String?
+  traceBytes        Int?
+  traceChecksum     String?
+  resultJson        String?
+  errorMessage      String?
+  startedAt         DateTime?
+  finishedAt        DateTime?
+  createdAt         DateTime  @default(now())
+
+  race       Race        @relation(fields: [raceId], references: [id], onDelete: Cascade)
+  renderJobs RenderJob[]
+
+  @@index([raceId, createdAt])
+  @@index([status])
+}
+
+model RenderJob {
+  id                 String    @id @default(cuid())
+  raceId             String
+  simulationRunId    String?
+  type               String    @default("LONG_FORM") // LONG_FORM | SHORTS
+  preset             String    @default("STANDARD")  // DRAFT | STANDARD | FINAL
+  width              Int
+  height             Int
+  fps                Int
+  status             String    @default("QUEUED")    // QUEUED | PREPARING | RENDERING | MUXING | COMPLETED | CANCELLING | CANCELLED | FAILED
+  stage              String?
+  progress           Float     @default(0)
+  priority           Int       @default(0)
+  attempt            Int       @default(0)
+  maxAttempts        Int       @default(3)
+  workerId           String?
+  pageTokenHash      String?
+  pageTokenExpiresAt DateTime?
+  logsPath           String?
+  outputPath         String?
+  errorMessage       String?
+  queuedAt           DateTime  @default(now())
+  startedAt          DateTime?
+  heartbeatAt        DateTime?
+  finishedAt         DateTime?
+
+  race          Race           @relation(fields: [raceId], references: [id], onDelete: Cascade)
+  simulationRun SimulationRun? @relation(fields: [simulationRunId], references: [id], onDelete: SetNull)
+  export        VideoExport?
+
+  @@index([status, queuedAt])
+  @@index([raceId, queuedAt])
+}
+
+model MediaAsset {
+  id           String   @id @default(cuid())
+  projectId    String?
+  type         String   // FLAG | MODEL | ENVIRONMENT | AUDIO_MUSIC | AUDIO_SFX | TEXTURE | FONT | THUMBNAIL_BG
+  name         String
+  relativePath String   @unique
+  mimeType     String
+  bytes        Int
+  checksum     String
+  license      String?
+  metadataJson String   @default("{}")
+  createdAt    DateTime @default(now())
+
+  project Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+
+  @@index([type])
+  @@index([projectId])
+}
+
+model Thumbnail {
+  id          String   @id @default(cuid())
+  projectId   String
+  raceId      String?
+  name        String
+  width       Int      @default(1280)
+  height      Int      @default(720)
+  configJson  String
+  previewPath String?
+  exportPath  String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  race    Race?   @relation(fields: [raceId], references: [id], onDelete: SetNull)
+
+  @@index([projectId])
+}
+
+model VideoExport {
+  id           String   @id @default(cuid())
+  renderJobId  String   @unique
+  raceId       String
+  relativePath String
+  format       String   @default("mp4")
+  width        Int
+  height       Int
+  fps          Int
+  durationSec  Float
+  bytes        Int
+  checksum     String
+  createdAt    DateTime @default(now())
+
+  renderJob RenderJob  @relation(fields: [renderJobId], references: [id], onDelete: Cascade)
+  race      Race       @relation(fields: [raceId], references: [id], onDelete: Cascade)
+  uploads   YouTubeUpload[]
+
+  @@index([raceId, createdAt])
+}
+
+model YouTubeAccount {
+  id              String   @id @default(cuid())
+  channelId       String   @unique
+  channelTitle    String
+  avatarUrl       String?
+  accessTokenEnc  String
+  refreshTokenEnc String
+  tokenExpiresAt  DateTime
+  scopes          String
+  status          String   @default("CONNECTED") // CONNECTED | REAUTH_REQUIRED | REVOKED
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  uploads YouTubeUpload[]
+}
+
+model YouTubeUpload {
+  id             String    @id @default(cuid())
+  videoExportId  String?
+  accountId      String
+  youtubeVideoId String?
+  status         String    @default("DRAFT") // DRAFT | AWAITING_APPROVAL | UPLOADING | PROCESSING | PUBLISHED | SCHEDULED | FAILED | CANCELLED
+  title          String
+  description    String    @default("")
+  tagsJson       String    @default("[]")
+  categoryId     String    @default("24")
+  playlistId     String?
+  privacyStatus  String    @default("private")
+  publishAt      DateTime?
+  progress       Float     @default(0)
+  errorMessage   String?
+  approvedAt     DateTime?
+  uploadedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  videoExport VideoExport?   @relation(fields: [videoExportId], references: [id], onDelete: SetNull)
+  account     YouTubeAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([accountId])
+}
