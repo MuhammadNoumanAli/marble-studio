@@ -1,0 +1,33 @@
+import { Module } from "@nestjs/common";
+import { ConfigModule } from "@nestjs/config";
+import { validateEnv } from "./config/env.js";
+import { PrismaModule } from "./prisma/prisma.module.js";
+import { DashboardModule } from "./modules/dashboard/dashboard.module.js";
+import { HealthModule } from "./modules/health/health.module.js";
+import { ObstaclesModule } from "./modules/obstacles/obstacles.module.js";
+import { ProjectsModule } from "./modules/projects/projects.module.js";
+import { RacesModule } from "./modules/races/races.module.js";
+import { RealtimeModule } from "./modules/realtime/realtime.module.js";
+import { SettingsModule } from "./modules/settings/settings.module.js";
+import { TracksModule } from "./modules/tracks/tracks.module.js";
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({
+      isGlobal: true,
+      cache: true,
+      envFilePath: [".env"],
+      validate: validateEnv,
+    }),
+    PrismaModule,
+    HealthModule,
+    DashboardModule,
+    ProjectsModule,
+    RacesModule,
+    TracksModule,
+    ObstaclesModule,
+    SettingsModule,
+    RealtimeModule,
+  ],
+})
+export class AppModule {}
