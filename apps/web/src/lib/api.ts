@@ -1,10 +1,18 @@
-import type { ProjectCreate, ProjectUpdate } from "@marble-studio/shared-types";
+import type {
+  ProjectCreate,
+  ProjectUpdate,
+  RaceCreate,
+  RaceParticipantInput,
+} from "@marble-studio/shared-types";
 import type {
   ApiErrorDetail,
   AppSettings,
   DashboardSummary,
   HealthResponse,
   ProjectSummary,
+  RaceParticipantRecord,
+  RaceParticipantsSaveResult,
+  RaceSummary,
 } from "./types";
 
 export const API_ORIGIN = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:4000";
@@ -71,5 +79,23 @@ export const api = {
         body: JSON.stringify(input),
       }),
     remove: (id: string) => request<{ id: string }>(`/projects/${id}`, { method: "DELETE" }),
+  },
+  races: {
+    list: (projectId: string) => request<RaceSummary[]>(`/projects/${projectId}/races`),
+    get: (id: string) => request<RaceSummary>(`/races/${id}`),
+    create: (projectId: string, input: RaceCreate) =>
+      request<RaceSummary>(`/projects/${projectId}/races`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    remove: (id: string) => request<{ id: string }>(`/races/${id}`, { method: "DELETE" }),
+    participants: {
+      list: (raceId: string) => request<RaceParticipantRecord[]>(`/races/${raceId}/participants`),
+      replace: (raceId: string, participants: RaceParticipantInput[]) =>
+        request<RaceParticipantsSaveResult>(`/races/${raceId}/participants`, {
+          method: "PUT",
+          body: JSON.stringify({ participants }),
+        }),
+    },
   },
 };

@@ -32,10 +32,11 @@ import { DeleteProjectDialog, RenameProjectDialog } from "./project-dialogs";
 const modules = [
   {
     title: "Race Designer",
-    phase: "Phase 5",
-    description: "Participants, countries, rules and reusable race templates.",
+    phase: "Phase 3",
+    description: "Countries, flags, marble colors, materials and the saved roster snapshot.",
     icon: Wand2,
     to: "designer",
+    available: true,
   },
   {
     title: "Track Builder",
@@ -182,7 +183,7 @@ export function ProjectDetailPage() {
               <p className="mt-4 font-medium">{module.title}</p>
               <p className="mt-1 text-sm text-muted-foreground">{module.description}</p>
               <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-primary">
-                Not built yet
+                {module.available ? "Open designer" : "Not built yet"}
                 <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
               </span>
             </Link>
@@ -192,11 +193,11 @@ export function ProjectDetailPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Phase 1 scope</CardTitle>
+          <CardTitle>Project scope</CardTitle>
           <CardDescription>
-            Project metadata is persisted. Race, track, camera and render screens are added in their
-            roadmap phases; their cards above explain what is missing instead of showing mock
-            controls.
+            Races and their participant snapshots persist today through the Race Designer. Track,
+            camera and render screens are added in their roadmap phases; their cards above explain
+            what is missing instead of showing mock controls.
           </CardDescription>
         </CardHeader>
       </Card>

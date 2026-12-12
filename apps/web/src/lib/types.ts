@@ -1,4 +1,9 @@
-import type { ProjectStatus } from "@marble-studio/shared-types";
+import type {
+  MarbleMaterial,
+  ProjectStatus,
+  RaceStatus,
+  RaceType,
+} from "@marble-studio/shared-types";
 
 export interface HealthResponse {
   status: "ok";
@@ -72,6 +77,44 @@ export interface AppSettings {
   worker: { tokenConfigured: boolean };
   security: { tokenEncryptionKeyConfigured: boolean };
   nodeVersion: string;
+}
+
+export interface RaceSummary {
+  id: string;
+  projectId: string;
+  name: string;
+  description: string;
+  raceType: RaceType;
+  status: RaceStatus;
+  seed: string;
+  participantCount: number;
+  configHash: string;
+  createdAt: string;
+  updatedAt: string;
+  track: { id: string; name: string } | null;
+  _count: {
+    participants: number;
+    simulationRuns: number;
+    renderJobs: number;
+  };
+}
+
+export interface RaceParticipantRecord {
+  id: string;
+  countryCode: string;
+  displayName: string;
+  seedIndex: number;
+  marbleSize: number;
+  marbleMass: number;
+  colorPrimary: string;
+  colorSecondary: string | null;
+  material: MarbleMaterial;
+}
+
+export interface RaceParticipantsSaveResult {
+  participantCount: number;
+  configHash: string;
+  participants: RaceParticipantRecord[];
 }
 
 export interface ApiErrorDetail {

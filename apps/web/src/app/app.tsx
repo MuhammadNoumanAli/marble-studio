@@ -15,6 +15,18 @@ const SimulationLabPage = lazy(() =>
   })),
 );
 
+const FlagLabPage = lazy(() =>
+  import("@/features/flags/flag-lab-page").then((module) => ({
+    default: module.FlagLabPage,
+  })),
+);
+
+const RaceDesignerPage = lazy(() =>
+  import("@/features/designer/race-designer-page").then((module) => ({
+    default: module.RaceDesignerPage,
+  })),
+);
+
 export function App() {
   return (
     <AppErrorBoundary>
@@ -32,8 +44,20 @@ export function App() {
             }
           />
           <Route
+            path="flags"
+            element={
+              <Suspense fallback={<Skeleton className="h-96 w-full" />}>
+                <FlagLabPage />
+              </Suspense>
+            }
+          />
+          <Route
             path="projects/:projectId/designer"
-            element={<NotAvailablePage title="Race Designer" phase="5" />}
+            element={
+              <Suspense fallback={<Skeleton className="h-96 w-full" />}>
+                <RaceDesignerPage />
+              </Suspense>
+            }
           />
           <Route
             path="projects/:projectId/track"
