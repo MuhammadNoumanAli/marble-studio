@@ -115,3 +115,4 @@ storage             Runtime data (database, traces, renders, exports); git-ignor
 
 See [`docs/06-installation.md`](docs/06-installation.md) for the full installation and
 troubleshooting notes.
+# marble-studio
