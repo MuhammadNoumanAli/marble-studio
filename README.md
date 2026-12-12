@@ -3,7 +3,9 @@
 Local-first marble racing simulation and YouTube production studio. Phase 1 delivered the
 monorepo foundation, the SQLite database, a NestJS API with dashboard aggregates and project
 CRUD, and a React dashboard shell. Phase 2 adds the fixed-step simulation loop, deterministic
-Rapier physics, the Three.js viewport, GPU diagnostics and the first benchmark log.
+Rapier physics, the Three.js viewport, GPU diagnostics and the first benchmark log. Phase 3 adds
+the 250-country catalog, rasterized flag textures, the flag atlas and marble materials, and the
+Race Designer roster persistence.
 
 The architecture package lives in [`docs/`](docs/). Scope comes from
 [`docs/07-roadmap.md`](docs/07-roadmap.md); measured results live in
@@ -54,22 +56,25 @@ metrics.
 
 ## Commands
 
-| Command             | Action                                                                         |
-| ------------------- | ------------------------------------------------------------------------------ |
-| `pnpm dev`          | Build packages, then watch packages and serve web (5173) + API (4000)          |
-| `pnpm build`        | Topological build of packages and apps                                         |
-| `pnpm typecheck`    | `tsc --noEmit` in every workspace                                              |
-| `pnpm lint`         | ESLint 9 flat config                                                           |
-| `pnpm format:check` | Prettier check                                                                 |
-| `pnpm test`         | Package build, Prisma generate, API build, Vitest unit + API integration tests |
-| `pnpm test:e2e`     | Rebuild the isolated E2E database, then run Playwright on ports 4400/5273      |
-| `pnpm db:generate`  | Regenerate the Prisma client (ESM)                                             |
-| `pnpm db:migrate`   | Apply committed migrations                                                     |
-| `pnpm db:seed`      | Upsert built-in obstacle definitions                                           |
-| `pnpm probe:ffmpeg` | Report available H.264 encoders and ffprobe availability                       |
-| `pnpm probe:webgl`  | Run the headless/headed WebGL diagnostic matrix and append docs/benchmarks.md  |
-| `pnpm bench:sim`    | Benchmark 10/20/50/100 marbles at 720p30 and append docs/benchmarks.md         |
-| `pnpm check:disk`   | Report free space against `RENDER_MIN_FREE_GB`                                 |
+| Command              | Action                                                                         |
+| -------------------- | ------------------------------------------------------------------------------ |
+| `pnpm dev`           | Build packages, then watch packages and serve web (5173) + API (4000)          |
+| `pnpm build`         | Topological build of packages and apps                                         |
+| `pnpm typecheck`     | `tsc --noEmit` in every workspace                                              |
+| `pnpm lint`          | ESLint 9 flat config                                                           |
+| `pnpm format:check`  | Prettier check                                                                 |
+| `pnpm test`          | Package build, Prisma generate, API build, Vitest unit + API integration tests |
+| `pnpm test:e2e`      | Rebuild the isolated E2E database, then run Playwright on ports 4400/5273      |
+| `pnpm gen:countries` | Regenerate the country catalog from `countries-list` + native flag aspects     |
+| `pnpm gen:flags`     | Rasterize every catalog flag to `assets/flags/<code>.png` + `LICENSES.txt`     |
+| `pnpm check:flags`   | Verify 250 flags at 512×288 with alpha; runs inside `pnpm test`                |
+| `pnpm db:generate`   | Regenerate the Prisma client (ESM)                                             |
+| `pnpm db:migrate`    | Apply committed migrations                                                     |
+| `pnpm db:seed`       | Upsert built-in obstacle definitions                                           |
+| `pnpm probe:ffmpeg`  | Report available H.264 encoders and ffprobe availability                       |
+| `pnpm probe:webgl`   | Run the headless/headed WebGL diagnostic matrix and append docs/benchmarks.md  |
+| `pnpm bench:sim`     | Benchmark 10/20/50/100 marbles at 720p30 and append docs/benchmarks.md         |
+| `pnpm check:disk`    | Report free space against `RENDER_MIN_FREE_GB`                                 |
 
 Ports: web 5173, API 4000 (`/api` prefix), render worker 4100 in Phase 7. The E2E suite starts
 its own API and web servers on 4400/5273 against `storage/db/marble-e2e.db`, so it can run
@@ -78,17 +83,54 @@ while `pnpm dev` is active and never touches the development database.
 ## Layout
 
 ```
-apps/web            React 19 + Vite 7 SPA; /simulation lab, bench.html diagnostic entry
+apps/web            React 19 + Vite 7 SPA; /simulation, /flags and /projects/:id/designer
 apps/api            NestJS 12 (ESM) REST API + Socket.IO gateway + Prisma 7
-packages/shared-types    Zod schemas, enums, canonical JSON/hash, arena descriptor
+packages/shared-types    Zod schemas, enums, canonical JSON/hash, arena, country catalog
 packages/simulation-core Seeded sfc32 PRNG, fixed 1/60 s clock, snapshots, checksum
 packages/physics-engine  Rapier 0.21 world, demo arena, deterministic marble bodies
-packages/three-engine    WebGL2 renderer, quality presets, instanced marbles, diagnostics
+packages/three-engine    WebGL2 renderer, quality presets, instanced marbles, flag atlas, materials
 packages/ui         Theme tokens and shadcn-style primitives
-scripts             probe-ffmpeg, probe-webgl, benchmark-sim, check-disk
-tests/e2e           Playwright dashboard, simulation and WebGL diagnostic tests
+assets/flags        Generated 512×288 flag PNGs and LICENSES.txt (public-domain sources)
+scripts             probes, benchmarks, disk check, country/flag generation and validation
+tests/e2e           Playwright dashboard, simulation, flags, designer and WebGL tests
 storage             Runtime data (database, traces, renders, exports); git-ignored
 ```
+
+## Phase 3 status
+
+- `shared-types` exposes a 250-country catalog (ISO alpha-2, English name, region, aliases and
+  native flag aspect). `countries-list` supplies names/continents and `svg-country-flags`
+  supplies public-domain SVGs; the two entries without flag artwork are excluded. Region data is
+  generated, not hand-maintained: `pnpm gen:countries`.
+- `pnpm gen:flags` rasterizes every SVG to a 512×288 PNG with alpha, preserving the native aspect
+  with transparent contain bars (`assets/flags/LICENSES.txt` records the sources). `pnpm
+check:flags` (also part of `pnpm test`) fails if a catalog flag is missing, has the wrong size,
+  is fully transparent or has an orphan PNG.
+- `/flags` is the Flag Lab: it builds four 2048×1152 atlases (8×8 cells of 256×144 with a 2 px
+  gutter) and renders every country on an instanced marble with the selected glass/glossy/matte
+  preset. The orientation check compares the source PNG with the sphere band so top/bottom and
+  left/right can be reviewed. Screenshots are written by the Playwright spec.
+- Marble materials use `MeshPhysicalMaterial` with clearcoat; per-instance attributes carry the
+  flag UV rect, band spans and secondary color. Outside the band the sphere keeps the
+  deterministic secondary color, so non-4:3 flags (Switzerland, Nepal, Qatar) are not stretched.
+- `/projects/:projectId/designer` creates races and edits the roster: searchable region-filtered
+  country picker, 2–100 participant limit, per-participant primary/secondary colors, material
+  and marble size, plus save/reload with a config hash. `PUT /api/races/:raceId/participants`
+  replaces the list in one transaction, assigns `seedIndex` from array order and rewrites the
+  race `configJson`, `configHash` and `participantCount`. Duplicate countries, unknown catalog
+  codes, malformed colors and lists above 100 are rejected with 400 responses; nothing is
+  silently truncated.
+- Round-trip coverage: the API integration test saves and reloads a 20-country roster, asserts
+  exact colors/material/size/order and that re-saving is deterministic. The Playwright designer
+  spec selects 20 countries through the UI, edits two, reloads and verifies both the DOM and the
+  API response.
+- Deliberate deviations from the docs, to review: `svg-country-flags` was chosen over a fixed
+  4:3 `flag-icons` set so native aspects stay correct; glass is approximated with clearcoat
+  rather than transmission (docs/08 only permits transmission after measuring the 100-marble
+  case); atlas slots follow catalog order in the lab and `seedIndex` order in races.
+- Not included yet: race rules/templates, track building, cameras, obstacles beyond the demo
+  arena, video capture, thumbnails and YouTube. `ffprobe.exe` is still missing next to
+  `ffmpeg.exe`; install it before Phase 7.
 
 ## Phase 2 status
 
@@ -115,4 +157,5 @@ storage             Runtime data (database, traces, renders, exports); git-ignor
 
 See [`docs/06-installation.md`](docs/06-installation.md) for the full installation and
 troubleshooting notes.
+
 # marble-studio
