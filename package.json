@@ -1,0 +1,40 @@
+{
+  "name": "marble-studio",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Local-first marble racing simulation and YouTube production studio",
+  "license": "UNLICENSED",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22.12.0 <25"
+  },
+  "scripts": {
+    "dev": "pnpm build:packages && pnpm --parallel --stream -r --filter @marble-studio/shared-types --filter @marble-studio/ui --filter @marble-studio/api --filter @marble-studio/web dev",
+    "dev:api": "pnpm --filter @marble-studio/api dev",
+    "dev:web": "pnpm --filter @marble-studio/web dev",
+    "build": "pnpm -r build",
+    "build:packages": "pnpm --filter @marble-studio/shared-types --filter @marble-studio/ui build",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "eslint .",
+    "format:check": "prettier --check .",
+    "test": "pnpm build:packages && pnpm db:generate && pnpm --filter @marble-studio/api build && vitest run",
+    "test:e2e": "pnpm build:packages && tsx scripts/prepare-e2e-db.ts && playwright test",
+    "db:generate": "pnpm --filter @marble-studio/api db:generate",
+    "db:migrate": "pnpm --filter @marble-studio/api db:migrate",
+    "db:seed": "pnpm --filter @marble-studio/api db:seed",
+    "probe:ffmpeg": "tsx scripts/probe-ffmpeg.ts",
+    "check:disk": "tsx scripts/check-disk.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.5",
+    "@playwright/test": "1.66.0",
+    "@types/node": "22.20.8",
+    "eslint": "9.39.5",
+    "globals": "17.15.0",
+    "prettier": "3.10.2",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.75.0",
+    "vitest": "5.1.2"
+  }
+}

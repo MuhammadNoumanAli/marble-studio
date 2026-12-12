@@ -1,0 +1,9 @@
+node_modules
+dist
+coverage
+playwright-report
+test-results
+storage
+apps/api/src/generated
+pnpm-lock.yaml
+docs

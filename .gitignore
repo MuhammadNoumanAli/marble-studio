@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Runtime storage (keep directory placeholders only)
+storage/**
+!storage/**/
+!storage/**/.gitkeep
+
+# Generated Prisma client
+apps/api/src/generated/prisma/
+
+# Test output
+coverage/
+playwright-report/
+test-results/
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db
