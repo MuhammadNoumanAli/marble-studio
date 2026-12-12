@@ -11,11 +11,17 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
-    include: ["@marble-studio/shared-types"],
+    include: ["@marble-studio/shared-types", "three", "@dimforge/rapier3d-compat"],
   },
   build: {
     commonjsOptions: {
       include: [/node_modules/, /shared-types/],
+    },
+    rollupOptions: {
+      input: {
+        index: fileURLToPath(new URL("./index.html", import.meta.url)),
+        bench: fileURLToPath(new URL("./bench.html", import.meta.url)),
+      },
     },
   },
   server: {

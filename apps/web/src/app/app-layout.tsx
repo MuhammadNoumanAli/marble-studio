@@ -3,6 +3,7 @@ import {
   Clapperboard,
   FolderKanban,
   LayoutDashboard,
+  Orbit,
   Settings,
   type LucideIcon,
 } from "lucide-react";
@@ -21,6 +22,7 @@ interface NavItem {
 const primaryNav: NavItem[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
   { to: "/projects", label: "Projects", icon: FolderKanban },
+  { to: "/simulation", label: "Simulation", icon: Orbit },
   { to: "/youtube", label: "YouTube", icon: Clapperboard },
   { to: "/settings", label: "Settings", icon: Settings },
 ];
@@ -57,9 +59,7 @@ function Sidebar() {
       </nav>
       <div className="border-t border-border p-4">
         <p className="text-[11px] uppercase tracking-wider text-muted-foreground">Build</p>
-        <p className="mt-1 text-xs text-sidebar-foreground/70">
-          Phase 1 — Foundation, database and dashboard
-        </p>
+        <p className="mt-1 text-xs text-sidebar-foreground/70">Phase 2 — 3D simulation engine</p>
       </div>
     </div>
   );

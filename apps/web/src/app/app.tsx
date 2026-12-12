@@ -1,3 +1,5 @@
+import { Skeleton } from "@marble-studio/ui";
+import { lazy, Suspense } from "react";
 import { Route, Routes } from "react-router-dom";
 import { DashboardPage } from "@/features/dashboard/dashboard-page";
 import { NotAvailablePage } from "@/features/not-available/not-available-page";
@@ -7,6 +9,12 @@ import { SettingsPage } from "@/features/settings/settings-page";
 import { AppLayout } from "./app-layout";
 import { AppErrorBoundary } from "./error-boundary";
 
+const SimulationLabPage = lazy(() =>
+  import("@/features/simulation/simulation-lab-page").then((module) => ({
+    default: module.SimulationLabPage,
+  })),
+);
+
 export function App() {
   return (
     <AppErrorBoundary>
@@ -15,6 +23,14 @@ export function App() {
           <Route index element={<DashboardPage />} />
           <Route path="projects" element={<ProjectsPage />} />
           <Route path="projects/:projectId" element={<ProjectDetailPage />} />
+          <Route
+            path="simulation"
+            element={
+              <Suspense fallback={<Skeleton className="h-96 w-full" />}>
+                <SimulationLabPage />
+              </Suspense>
+            }
+          />
           <Route
             path="projects/:projectId/designer"
             element={<NotAvailablePage title="Race Designer" phase="5" />}

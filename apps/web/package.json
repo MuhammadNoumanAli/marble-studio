@@ -10,7 +10,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@marble-studio/physics-engine": "workspace:*",
     "@marble-studio/shared-types": "workspace:*",
+    "@marble-studio/simulation-core": "workspace:*",
+    "@marble-studio/three-engine": "workspace:*",
     "@marble-studio/ui": "workspace:*",
     "lucide-react": "1.91.0",
     "react": "19.3.1",

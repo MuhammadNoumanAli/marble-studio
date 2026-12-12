@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Marble Studio — simulation benchmark</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #060a14;
+        color: #c9d4ea;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      }
+      #bench-canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+      #bench-output {
+        position: fixed;
+        left: 0;
+        top: 0;
+        margin: 0;
+        padding: 8px 12px;
+        max-width: 60vw;
+        max-height: 40vh;
+        overflow: auto;
+        font-size: 11px;
+        line-height: 1.45;
+        white-space: pre-wrap;
+        background: rgba(4, 8, 16, 0.72);
+        border-bottom-right-radius: 8px;
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="bench-canvas" aria-label="Simulation benchmark viewport"></canvas>
+    <pre id="bench-output">starting…</pre>
+    <script type="module" src="/src/bench/main.ts"></script>
+  </body>
+</html>
