@@ -3,10 +3,55 @@ import { Injectable, NotFoundException } from "@nestjs/common";
 import {
   canonicalHash,
   canonicalize,
+  getCountry,
+  MarbleMaterialSchema,
+  type MarbleMaterial,
   type RaceCreate,
+  type RaceParticipantsReplace,
   type RaceUpdate,
 } from "@marble-studio/shared-types";
 import { PrismaService } from "../../prisma/prisma.service.js";
+
+interface ParticipantRow {
+  id: string;
+  countryCode: string;
+  displayName: string;
+  seedIndex: number;
+  marbleSize: number;
+  marbleMass: number;
+  colorPrimary: string;
+  colorSecondary: string | null;
+  appearanceJson: string;
+}
+
+function readMaterial(appearanceJson: string): MarbleMaterial {
+  try {
+    const parsed: unknown = JSON.parse(appearanceJson);
+    if (parsed && typeof parsed === "object" && "material" in parsed) {
+      const result = MarbleMaterialSchema.safeParse((parsed as { material?: unknown }).material);
+      if (result.success) {
+        return result.data;
+      }
+    }
+  } catch {
+    // Fall through to the default; a malformed snapshot must not break reads.
+  }
+  return "glass";
+}
+
+function toParticipant(row: ParticipantRow) {
+  return {
+    id: row.id,
+    countryCode: row.countryCode,
+    displayName: row.displayName,
+    seedIndex: row.seedIndex,
+    marbleSize: row.marbleSize,
+    marbleMass: row.marbleMass,
+    colorPrimary: row.colorPrimary,
+    colorSecondary: row.colorSecondary,
+    material: readMaterial(row.appearanceJson),
+  };
+}
 
 @Injectable()
 export class RacesService {
@@ -122,5 +167,99 @@ export class RacesService {
     await this.ensureRace(id);
     await this.prisma.race.delete({ where: { id } });
     return { id };
+  }
+
+  async listParticipants(raceId: string) {
+    await this.ensureRace(raceId);
+    const rows = await this.prisma.raceParticipant.findMany({
+      where: { raceId },
+      orderBy: { seedIndex: "asc" },
+    });
+    return rows.map(toParticipant);
+  }
+
+  /**
+   * Replaces the whole participant list in one transaction. Order defines
+   * `seedIndex`; the race config and its hash are rewritten so a saved race
+   * carries the exact appearance snapshot. Count limits are enforced by
+   * `RaceParticipantsReplaceSchema` and are never applied by truncation.
+   */
+  async replaceParticipants(raceId: string, input: RaceParticipantsReplace) {
+    const race = await this.prisma.race.findUnique({
+      where: { id: raceId },
+      select: { id: true, raceType: true, seed: true, configJson: true },
+    });
+    if (!race) {
+      throw new NotFoundException(`Race ${raceId} was not found`);
+    }
+
+    const rows = input.participants.map((participant, seedIndex) => {
+      const country = getCountry(participant.countryCode);
+      return {
+        raceId,
+        countryCode: participant.countryCode,
+        displayName: participant.displayName ?? country.name,
+        seedIndex,
+        marbleSize: participant.marbleSize,
+        marbleMass: participant.marbleMass,
+        colorPrimary: participant.colorPrimary,
+        colorSecondary: participant.colorSecondary,
+        appearanceJson: canonicalize({ version: 1, material: participant.material }),
+        startPositionJson: canonicalize({}),
+      };
+    });
+
+    let existingConfig: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = JSON.parse(race.configJson);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existingConfig = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // A malformed draft config is replaced by a clean V1 document below.
+    }
+
+    const config: Record<string, unknown> = {
+      ...existingConfig,
+      version: 1,
+      raceType: race.raceType,
+      randomSeed: race.seed,
+      participants: rows.map((row) => ({
+        countryCode: row.countryCode,
+        displayName: row.displayName,
+        seedIndex: row.seedIndex,
+        marbleSize: row.marbleSize,
+        marbleMass: row.marbleMass,
+        colorPrimary: row.colorPrimary,
+        colorSecondary: row.colorSecondary,
+        material: input.participants[row.seedIndex]?.material ?? "glass",
+      })),
+    };
+
+    const configHash = await canonicalHash(config);
+    const configJson = canonicalize(config);
+
+    const saved = await this.prisma.$transaction(async (transaction) => {
+      await transaction.raceParticipant.deleteMany({ where: { raceId } });
+      await transaction.raceParticipant.createMany({ data: rows });
+      await transaction.race.update({
+        where: { id: raceId },
+        data: {
+          participantCount: rows.length,
+          configJson,
+          configHash,
+        },
+      });
+      return transaction.raceParticipant.findMany({
+        where: { raceId },
+        orderBy: { seedIndex: "asc" },
+      });
+    });
+
+    return {
+      participantCount: rows.length,
+      configHash,
+      participants: saved.map(toParticipant),
+    };
   }
 }

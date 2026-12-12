@@ -1,9 +1,11 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Param, Patch, Post, Put } from "@nestjs/common";
 import {
   IdSchema,
   RaceCreateSchema,
+  RaceParticipantsReplaceSchema,
   RaceUpdateSchema,
   type RaceCreate,
+  type RaceParticipantsReplace,
   type RaceUpdate,
 } from "@marble-studio/shared-types";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.js";
@@ -42,5 +44,18 @@ export class RacesController {
   @Delete("races/:id")
   remove(@Param("id", new ZodValidationPipe(IdSchema)) id: string) {
     return this.races.remove(id);
+  }
+
+  @Get("races/:raceId/participants")
+  listParticipants(@Param("raceId", new ZodValidationPipe(IdSchema)) raceId: string) {
+    return this.races.listParticipants(raceId);
+  }
+
+  @Put("races/:raceId/participants")
+  replaceParticipants(
+    @Param("raceId", new ZodValidationPipe(IdSchema)) raceId: string,
+    @Body(new ZodValidationPipe(RaceParticipantsReplaceSchema)) body: RaceParticipantsReplace,
+  ) {
+    return this.races.replaceParticipants(raceId, body);
   }
 }
