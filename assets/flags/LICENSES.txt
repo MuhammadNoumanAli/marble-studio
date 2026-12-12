@@ -1,0 +1,19 @@
+Flag textures in this directory are generated, not hand-edited.
+Do not edit the PNGs; run "pnpm gen:flags" instead.
+
+Source artwork
+  svg-country-flags 1.2.10
+  https://github.com/hjnilsson/country-flags
+  License: public domain (PD)
+
+Country names and ISO codes used to drive generation
+  countries-list 3.4.1
+  https://github.com/annexare/Countries
+  License: MIT
+
+Rasterizer
+  sharp 0.35.6 (Apache-2.0), librsvg-backed SVG decoding
+
+Output
+  512×288 PNG, native aspect ratio preserved with transparent "contain" bars,
+  one file per ISO 3166-1 alpha-2 code in the Marble Studio country catalog.
