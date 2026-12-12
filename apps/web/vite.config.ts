@@ -5,6 +5,9 @@ import { defineConfig } from "vite";
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // Repository-level assets (flags, environments, audio) are served at their
+  // documented paths, e.g. /flags/jp.png from assets/flags/jp.png.
+  publicDir: fileURLToPath(new URL("../../assets", import.meta.url)),
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
