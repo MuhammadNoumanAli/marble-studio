@@ -1,0 +1,48 @@
+import { Route, Routes } from "react-router-dom";
+import { DashboardPage } from "@/features/dashboard/dashboard-page";
+import { NotAvailablePage } from "@/features/not-available/not-available-page";
+import { ProjectDetailPage } from "@/features/projects/project-detail-page";
+import { ProjectsPage } from "@/features/projects/projects-page";
+import { SettingsPage } from "@/features/settings/settings-page";
+import { AppLayout } from "./app-layout";
+import { AppErrorBoundary } from "./error-boundary";
+
+export function App() {
+  return (
+    <AppErrorBoundary>
+      <Routes>
+        <Route element={<AppLayout />}>
+          <Route index element={<DashboardPage />} />
+          <Route path="projects" element={<ProjectsPage />} />
+          <Route path="projects/:projectId" element={<ProjectDetailPage />} />
+          <Route
+            path="projects/:projectId/designer"
+            element={<NotAvailablePage title="Race Designer" phase="5" />}
+          />
+          <Route
+            path="projects/:projectId/track"
+            element={<NotAvailablePage title="Track Builder" phase="4" />}
+          />
+          <Route
+            path="projects/:projectId/cameras"
+            element={<NotAvailablePage title="Camera System" phase="6" />}
+          />
+          <Route
+            path="projects/:projectId/production"
+            element={<NotAvailablePage title="Video Production" phase="7–8" />}
+          />
+          <Route
+            path="projects/:projectId/thumbnails"
+            element={<NotAvailablePage title="Thumbnail Studio" phase="9" />}
+          />
+          <Route path="youtube" element={<NotAvailablePage title="YouTube Manager" phase="10" />} />
+          <Route path="settings" element={<SettingsPage />} />
+          <Route
+            path="*"
+            element={<NotAvailablePage title="Page not found" phase="—" notFound />}
+          />
+        </Route>
+      </Routes>
+    </AppErrorBoundary>
+  );
+}
