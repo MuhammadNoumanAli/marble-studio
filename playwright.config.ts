@@ -20,6 +20,9 @@ const webPort = 5273;
 export default defineConfig({
   testDir: "./tests/e2e",
   fullyParallel: false,
+  // The first Vite page load pays dependency optimization on this low-power
+  // machine; the 30 s Playwright default was not enough for the cold start.
+  timeout: 120_000,
   // One worker: the documented 15 W target machine cannot render two 720p WebGL
   // scenes and a benchmark diagnostic concurrently without distorting timings.
   workers: 1,
