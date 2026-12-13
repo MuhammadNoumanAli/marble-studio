@@ -184,26 +184,25 @@ QUEUED → PREPARING → RENDERING → MUXING → COMPLETED
 
 ## 1.6 Data contracts
 
-### Trace file (`*.mst`, version 1)
+### Trace bundle (`*.mst` + `*.events.jsonl`, format version 1)
 
-```
-Header (little-endian):
-  magic           4 bytes  "MST1"
-  formatVersion   u16
-  dtSeconds       f32
-  marbleCount     u16
-  frameCount      u32
-  simulationMs    u32
-Frame block per tick:
-  marbleCount × [posX,posY,posZ, quatX,quatY,quatZ,quatW] as f32
-Events file (`*.events.jsonl`):
-  {tick, type, participantId?, obstacleId?, data}
-Footer:
-  sha256 of all preceding bytes (32 bytes)
-```
+`docs/08-performance.md` §8.5 is the normative trace contract and supersedes the earlier
+compact sketch in this section. In summary, a simulation run produces two files:
 
-At 100 marbles and 60 Hz for 10 minutes the trace is ≈ 101 MB, acceptable on local disk. The
-format is versioned; readers reject unknown `formatVersion`.
+- `<runId>.mst`: a 40-byte little-endian header (`MST1`, format version, flags, dt numerator and
+  denominator, marble count, snapshot interval, snapshot count, simulation version code, a
+  64-bit seed, metadata length, event count), UTF-8 JSON metadata with the participant table,
+  then tick-stamped snapshots of `float32` position and normalized `xyzw` quaternion per marble,
+  then a 32-byte SHA-256 footer over all preceding `.mst` bytes.
+- `<runId>.events.jsonl`: a JSONL header line plus bounded event records ordered by
+  non-decreasing tick.
+
+`SimulationRun.traceChecksum` stores the combined checksum
+`sha256("MST-TRACE\0" || mstBytes || eventsBytes)`; `traceBytes` stores both file sizes.
+`durationTicks = snapshotCount × snapshotIntervalTicks`; readers reject unknown format and
+simulation versions, validate lengths, ticks, participant slots and checksums before replay.
+Multi-round and tournament runs are one continuous trace with per-heat tick ranges; the series
+annex in §8.5.11 defines hidden slots, countdown snapshots and advancement records.
 
 ### Canonical config hash
 
@@ -223,7 +222,9 @@ POST   /projects/:id/duplicate
 GET    /projects/:id/races       POST /projects/:id/races
 GET    /races/:id                PATCH /races/:id           DELETE /races/:id
 POST   /races/:id/simulate       GET /races/:id/runs
-GET    /runs/:id                 GET /runs/:id/trace         (tokenized stream)
+GET    /runs/:id                 GET /runs/:id/trace        (full file; §8.5.10)
+GET    /runs/:id/events          GET /runs/:id/events/raw   (JSONL sidecar)
+GET    /runs/:id/heats           (persisted multi-round/tournament heats)
 
 GET    /projects/:id/tracks      POST /projects/:id/tracks
 GET    /tracks/:id               PATCH /tracks/:id          DELETE /tracks/:id

@@ -7,9 +7,10 @@ Rapier physics, the Three.js viewport, GPU diagnostics and the first benchmark l
 the 250-country catalog, rasterized flag textures, the flag atlas and marble materials, and the
 Race Designer roster persistence. Phase 4 adds the track builder: six environments, ten segment
 types, the data-driven obstacle library, shared preview/physics geometry, and validated GLB
-model import. Phase 5 adds the deterministic race engine: all five modes, sensor-driven
-elimination and finish detection, persisted simulation runs, a checksummed trace replay and the
-Race Day results screens.
+model import. Phase 5 adds the deterministic race engine: all five modes with real multi-round
+and tournament execution, a trace-timeline countdown, sensor-driven elimination and finish
+detection, persisted runs and heats, a checksummed MST1 trace replay and the Race Day results
+screens.
 
 The architecture package lives in [`docs/`](docs/). Scope comes from
 [`docs/07-roadmap.md`](docs/07-roadmap.md); measured results live in
@@ -87,48 +88,91 @@ while `pnpm dev` is active and never touches the development database.
 ## Layout
 
 ```
-apps/web            React 19 + Vite 7 SPA; /simulation, /flags, /projects/:id/designer and /track
+apps/web            React 19 + Vite 7 SPA; /simulation, /flags and project-scoped designer, track builder, Race Day and replay
 apps/api            NestJS 12 (ESM) REST API + Socket.IO gateway + Prisma 7
 packages/shared-types    Zod schemas, enums, canonical JSON/hash, arena, countries, track geometry and GLB validation
-packages/simulation-core Seeded sfc32 PRNG, fixed 1/60 s clock, snapshots, checksum
+packages/simulation-core Seeded sfc32 PRNG, fixed 1/60 s clock, snapshots, slerp interpolation, MST1 trace writer/reader and checksums
+packages/race-engine    Heat state machine, series/tournament execution, events, templates and standings
 packages/physics-engine  Rapier 0.21 world, demo arena, deterministic marble bodies and track colliders
 packages/three-engine    WebGL2 renderer, quality presets, instanced marbles, flag atlas, materials, track preview
 packages/obstacle-library  Thirteen data-driven obstacle definitions, colliders, motion and metadata
 packages/ui         Theme tokens and shadcn-style primitives
 assets/flags        Generated 512×288 flag PNGs and LICENSES.txt (public-domain sources)
 scripts             probes, benchmarks, disk check, country/flag generation and validation
-tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder and WebGL tests
+tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder, race-day and WebGL tests
 storage             Runtime data (database, traces, renders, exports); git-ignored
 ```
 
 ## Phase 5 status
 
+**Implemented**
+
 - `race-engine` consumes per-tick `RaceFrame` snapshots and owns progression, not physics:
   `LAST_STANDING`, `FINISH_LINE`, `MULTI_ROUND`, `SURVIVAL` and `TOURNAMENT` share one heat state
   machine, countdown/start/elimination/finish/winner/celebration events, and deterministic
   tie-breaks (deepest fall first, then seed index; finishes by arrival order; survivors by seed).
-- Physics stays at a fixed 60 Hz step. The runner writes an `MST1` trace (positions, quaternions
-  and per-marble state per frame) plus a canonical checksum; repeating a run with the same seed,
-  roster, track and rules reproduces both the standings and the checksum byte for byte.
-- `POST /api/races/:id/simulate` persists a `SimulationRun` with placements, `eliminatedTick` and
-  `isWinner`. Runs are reused by canonical `configHash`; `{ force: true }` re-simulates and keeps
-  the same checksum. Traces stream from `/api/runs/:id/trace` with an `X-Trace-Checksum` header,
-  and events from `/api/runs/:id/events`.
+- Multi-round and tournament are executed, not just planned. `MULTI_ROUND` runs every round,
+  keeps the top `ceil(n/2)` (one winner in the final round) and persists each heat; `TOURNAMENT`
+  snake-splits into `tournamentHeatSize` heats (default 8), advances one winner per heat and runs
+  byes as real 1-marble heats. Participant identity and original `seedIndex` survive every round;
+  heat seeds derive from `(seed, round, heat)` through BigInt; the supported series limit is 32.
+- The countdown is a real gate in the simulation timeline: physics poses stay frozen for
+  `countdownTicks`, `race.countdown`/`race.start` fire on the correct ticks, and the trace plus
+  replay show the same countdown at 0 s and 3 s regardless of frame rate.
+- The countdown, finish order and timeout rules are deterministic. Finishers rank by arrival;
+  in a finish-line timeout the greatest progress wins, with `seedIndex` as the tie-break (not
+  seed 0). A marble that finishes and falls on the same tick counts as finished.
+- Physics stays at a fixed 60 Hz step. The runner writes an `MST1` bundle per
+  [`docs/08-performance.md`](docs/08-performance.md) §8.5 (header, metadata, snapshots, SHA-256
+  footer and a JSONL event sidecar with a combined `MST-TRACE\0` checksum). Format versions are
+  explicit and unsupported versions, truncation, corruption, structural errors and participant
+  mismatches are rejected before replay.
+- `POST /api/races/:id/simulate` persists a `SimulationRun` plus one `SimulationHeat` per executed
+  heat, with placements, `eliminatedTick` and `isWinner`. Runs are reused by canonical
+  `configHash`; `{ force: true }` re-simulates and keeps the same checksum. A per-race mutex
+  serializes concurrent simulations, and failed runs leave no partial trace or inconsistent rows.
+  `Race.status` follows `DRAFT | READY | SIMULATING | COMPLETED | ARCHIVED`.
+- Trace access: `GET /api/runs/:id/trace` (full `.mst`, `X-Trace-Checksum` header),
+  `GET /api/runs/:id/events`, `GET /api/runs/:id/events/raw` and `GET /api/runs/:id/heats`. The
+  browser fetches the `.mst` and raw event sidecar, verifies the footer and combined checksum
+  against the stored `traceChecksum`, then enables replay.
 - `/projects/:projectId/races` is Race Day: choose a saved track per race, simulate, then open the
-  replay. The replay page renders the persisted trace with instanced marbles, interpolation
-  between frames, hidden marbles after elimination/finish, play/pause/scrub/speed controls, a live
-  leaderboard, the event feed, a winner card and the final standings table.
-- Elimination sensors and finish-line overlaps are emitted by the physics engine from Rapier
-  collision events. The engine ignores elimination input in `NONE` mode, honors `ZONE_ONLY`, and
-  records a marble that finishes and falls on the same tick as finished.
-- The Phase 4 GLB audit items are closed: a 30 MB byte cap, buffer-view/accessor range, alignment
-  and stride checks, embedded-image enforcement, finite node transforms and finite accessor
-  bounds. Parsed GLB GPU resources are disposed when the builder or replay unmounts.
-- Coverage: 30 heat tests (elimination ordering, duplicate prevention, finish detection,
-  completion, repeatability, duration clamp), 9 series tests, 6 template tests, 7 sensor tests,
-  API integration tests for finish-line and elimination-zone races, run reuse/force and GLB
-  rejection, and a Playwright race-day spec (simulate → replay → standings → reuse/force).
-- Not included yet: cameras, video capture, audio, thumbnails and YouTube publishing.
+  replay. The replay renders the persisted trace with instanced marbles, slerp interpolation,
+  hidden marbles after elimination/finish (and non-participants between heats), play/pause/scrub/
+  speed controls, per-heat countdown, a live leaderboard, the event feed, a series heat table,
+  champion label, winner card and final standings.
+- Elimination sensors and finish-line overlaps come from Rapier collision events; the engine
+  ignores elimination input in `NONE` mode and honors `ZONE_ONLY`.
+- A committed test proves an obstacle interaction changes the marble trajectory or the result;
+  the Phase 4 GLB hardening (30 MB cap, range/alignment/stride checks, embedded-image
+  enforcement, finite transforms and disposal on unmount) is carried forward.
+
+**Verified**
+
+- `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm test` and `pnpm test:e2e` pass with
+  real exit codes; exact counts are listed in the Phase 5 acceptance report.
+- Unit suites cover heat ordering, duplicate prevention, finish detection, completion, duration
+  clamp, timeout ordering, countdown gating (0 s and 3 s), series advancement, duplicate
+  advancement, byes/odd groups, tie-breaks, bracket sizes, champion consistency, trace
+  header/footer, checksum verification, truncated/corrupted traces, unsupported versions and
+  participant/snapshot integrity. API integration covers finish-line and elimination-zone races,
+  multi-round/tournament persistence, run reuse/force, concurrent simulation and GLB rejection.
+- The Playwright race-day spec exercises all three workflows (single race with 3 s countdown,
+  10→5→3 multi-round, 5-participant tournament with byes and champion) and recomputes the trace
+  footer and combined checksums in the browser.
+- Same seed, roster, track and rules reproduce the standings and trace checksum byte for byte.
+
+**Deferred to Phase 7**
+
+- HTTP Range, ETag, HEAD and render-worker token authentication on the trace endpoints. Phase 5
+  serves complete files from the unauthenticated local-development API after browser-side bundle
+  verification; `docs/08-performance.md` §8.5.10 records this explicitly and keeps the Phase 7
+  Range/token contract normative.
+
+**Still unsupported**
+
+- Camera systems, camera timelines, video capture/rendering, audio, thumbnails and YouTube
+  publishing (Phases 6–10), and series rosters above 32 participants.
 
 ## Phase 4 status
 

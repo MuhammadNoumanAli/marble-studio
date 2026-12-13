@@ -551,6 +551,14 @@ not assumed. The browser is never asked to hash a whole trace.
 reuses a successful verification only if size, mtime and checksum still match; otherwise it
 re-verifies. A checksum mismatch always fails the job.
 
+**Phase 5 status — deferred to Phase 7.** In Phase 5 the render worker does not exist yet.
+`GET /api/runs/:id/trace` and `GET /api/runs/:id/events/raw` serve the complete files over the
+unauthenticated, local-development API; they do not advertise `Accept-Ranges`, `ETag` or `HEAD`.
+The browser fetches both files once, verifies the footer and combined checksum (§8.5.6) and only
+then enables replay. This is an explicit, temporary deferral, not a relaxation of the contract:
+before Phase 7 rendering is enabled the trace endpoint **must** satisfy the following, including
+render-worker token authentication.
+
 **Range contract.** `GET /api/runs/:id/trace`, authenticated with the job's single-use token as
 in Section 1.6, must:
 
@@ -581,8 +589,44 @@ manifest checksum.
 | Participant table mismatch | metadata vs header vs race | `TRACE_PARTICIPANT_MISMATCH`; job `FAILED` |
 | Non-monotonic ticks, bad JSON, oversized event line | structural pass | `TRACE_STRUCTURE_INVALID`; job `FAILED` |
 | Non-finite float or quaternion norm outside 1e-4 | structural pass | `TRACE_DATA_INVALID`; job `FAILED` |
-| Range unsupported for a large trace, or ETag mismatch | HTTP response | `TRACE_RANGE_UNSUPPORTED`; job `FAILED` |
+| Range unsupported for a large trace, or ETag mismatch | HTTP response | `TRACE_RANGE_UNSUPPORTED`; job `FAILED` (Phase 7) |
 | File changed after verification | size/mtime/checksum recheck | re-verify; mismatch → `TRACE_CORRUPT` |
+
+### 8.5.11 Series traces (MULTI_ROUND and TOURNAMENT)
+
+Multi-round and tournament runs execute every configured heat and store them in one bundle with
+a single continuous global tick timeline. A series is not a plan: each heat is simulated, and its
+result, advancement and trace range are persisted.
+
+- **Roster slots.** `marbleCount` is the full roster. Slots are ordered by `seedIndex` ascending
+  and are stable for the whole bundle; the metadata participant table records
+  `{slot, participantId, seedIndex, countryCode}` in that order.
+- **Continuous ticks.** Heat `h` starts at `startTick = snapshotCount` after all earlier heats.
+  Snapshot ticks continue without gaps, so `next.startTick = previous.endTick + 1` and the
+  trace's `durationTicks` covers the whole series. `snapshotIntervalTicks` is 1.
+- **Hidden slots.** In every heat snapshot, marbles not in that heat are written at
+  `(0, −1000, 0)` with the identity quaternion. Replay hides those slots; a marble's screen
+  position therefore never leaks across heats.
+- **Per-heat seed.** Each heat derives its seed deterministically:
+  `deriveHeatSeed(seed, round, heat) = (seed + (round·97 + heat + 1) · 0x9e3779b97f4a7c15) mod 2^64`,
+  computed with `BigInt` and never through `Number`.
+- **Countdown.** Snapshots at local ticks `0 … countdownTicks` repeat the spawn pose with physics
+  and race rules gated. `race.countdown` is recorded at the heat's `startTick`, `race.start` at
+  `startTick + countdownTicks`, and no finish or elimination is recorded before that tick.
+- **Events.** Event records carry `round` (and series event `data.heat`). Each heat is bracketed
+  by `series.heat` at its start and `series.heat.end` at its `endTick`; `series.end` is written at
+  the final heat's end. A bye is executed as a real heat over one marble so every heat has a
+  trace range and a persisted result.
+- **Advancement.** `MULTI_ROUND` runs one heat per round over the survivors and advances the top
+  `ceil(n/2)`; the final round advances exactly one winner. `TOURNAMENT` deals survivors into
+  heats of at most `tournamentHeatSize` (default 8) in snake order and advances exactly one
+  winner per heat; byes and odd counts are handled by real single-marble heats. No participant
+  can appear twice in a round or advance twice. Final standings come from the executed heats:
+  champion = final heat winner, then final-heat placement, then latest round, placement and seed.
+- **Size limit.** A series run supports at most 32 participants (API-enforced) so a full
+  tournament trace remains bounded; single-heat modes keep the existing 100-marble limit.
+- **Verification.** The combined checksum and footer rules in §8.5.6 are identical; verification
+  proves the entire series, not one heat.
 
 ## 8.6 Frame capture, streaming and backpressure
 

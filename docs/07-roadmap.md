@@ -102,19 +102,70 @@ Exit criteria
 
 ## Phase 5 — Race engine, elimination, results (~3–4 days)
 
-Status: **implemented** — pending acceptance review. The deterministic race engine, sensor
-elimination/finish detection, checksummed trace replay, persisted runs with reuse by config hash
-and the Race Day results screens are in place; the Phase 5 exit criteria are covered by Vitest,
-API integration and a Playwright race-day test.
+Status: **implemented, remediation applied** — pending acceptance review of the remediation
+described below.
 
-Scope
+Implemented
 
-- Modes: last marble standing, finish-line, multi-round elimination, survival, tournament.
-- Countdown, race progression, leaderboard, elimination detection, round transitions, winner
-  detection, final results, celebration event.
-- Trace writer (`.mst` + events) with checksum; replay player; simulation run persistence and
-  reuse by config hash/seed/version.
-- Six race templates from the brief.
+- Five modes (`LAST_STANDING`, `FINISH_LINE`, `MULTI_ROUND`, `SURVIVAL`, `TOURNAMENT`) on one
+  heat state machine: countdown → start → elimination/finish → winner → celebration. Rules
+  ignore touches and falls until the countdown ends.
+- Real multi-round execution: every configured round runs and is persisted, qualifiers advance
+  by `ceil(n/2)` per non-final round, the final round produces exactly one winner, and round
+  planning is never mistaken for execution.
+- Real tournament execution: deterministic snake split into heats (`tournamentHeatSize`,
+  default 8), one winner per heat, byes run as real 1-marble heats, bracket and heat history
+  preserved and persisted; supported up to 32 participants (series limit).
+- Participant identity is preserved across rounds via original `seedIndex`; heat seeds derive
+  from `(seed, round, heat)` through BigInt, so repeat runs are byte-identical.
+- Countdown gate lives in the simulation timeline: snapshot poses are frozen for
+  `countdownTicks`, `race.countdown`/`race.start` fire on the right ticks, and the trace and
+  replay show the same countdown independent of frame rate.
+- MST1 trace bundle per `docs/08-performance.md` §8.5: 40-byte header, JSON metadata,
+  tick + `7×N` float32 snapshots, SHA-256 footer, JSONL event sidecar, combined
+  `MST-TRACE\0` checksum; explicit format version, length/structure validation, truncation
+  and corruption detection, and participant-count checks.
+- `SimulationHeat` persistence for every heat of every mode, plus `SimulationRun` reuse by
+  canonical `configHash`, `{ force: true }` re-simulation to the same checksum, per-race
+  simulation mutex, and temp-file + rename atomic writes with cleanup on failure.
+- Finish-line timeout policy: finishers rank by arrival; among non-finishers at `TIME_LIMIT`
+  the greatest progress wins, ties by `seedIndex` (not seed 0).
+- Race Day screens: single-race, multi-round and tournament results; replay interpolates
+  with slerp, verifies the combined bundle before playback, exposes per-heat countdown,
+  series heat table and champion, and hides finished/eliminated and non-participating slots.
+- Race status lifecycle (`DRAFT | READY | SIMULATING | COMPLETED | ARCHIVED`) matches the
+  simulation lifecycle.
+- Six race templates from the brief ship as `race-engine` presets and are covered by template
+  tests.
+
+Verified
+
+- `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm test` and `pnpm test:e2e` pass with
+  real exit codes; counts are recorded in the Phase 5 acceptance report.
+- Unit coverage: heat elimination ordering, duplicate prevention, finish detection, completion,
+  duration clamp, time-limit ordering, countdown gating at 0 s and 3 s, series advancement,
+  duplicate-advancement rejection, byes and odd groups, tie-breaks, bracket sizes and champion
+  consistency; trace header/footer, checksum verification, truncation, corruption, unsupported
+  versions and participant mismatch.
+- API integration coverage: finish-line and elimination-zone races, multi-round and tournament
+  persistence, run reuse/force, concurrent simulation requests and GLB rejection.
+- Playwright race-day spec runs all three workflows (single race with 3 s countdown,
+  10→5→3 multi-round, 5-participant tournament with byes and champion) and recomputes the
+  footer and combined checksums in the browser.
+- Determinism: same seed/config/track/rules reproduce standings and the trace checksum.
+
+Deferred to Phase 7
+
+- HTTP Range, ETag, HEAD and render-worker token authentication on the trace endpoints. Phase 5
+  serves complete files from the unauthenticated local-development API and the browser verifies
+  the footer and combined checksum before playback; `docs/08-performance.md` §8.5.10 records
+  this deferral explicitly and keeps the Phase 7 Range/token contract normative.
+
+Still unsupported (out of Phase 5 scope, not regressions)
+
+- Camera systems, camera timelines, video capture/rendering, audio production, thumbnails and
+  YouTube upload — all belong to Phases 6–10.
+- Series rosters above 32 participants.
 
 Exit criteria
 

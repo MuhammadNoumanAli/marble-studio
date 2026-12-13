@@ -114,7 +114,7 @@ model Race {
   name              String
   description       String   @default("")
   raceType          String   @default("LAST_STANDING")
-  status            String   @default("DRAFT")
+  status            String   @default("DRAFT") // DRAFT | READY | SIMULATING | COMPLETED | ARCHIVED
   participantCount  Int      @default(0)
   seed              String
   simulationVersion String   @default("1.0.0")
@@ -213,9 +213,33 @@ model SimulationRun {
 
   race       Race        @relation(fields: [raceId], references: [id], onDelete: Cascade)
   renderJobs RenderJob[]
+  heats      SimulationHeat[]
 
   @@index([raceId, createdAt])
   @@index([status])
+}
+
+/// One executed heat of a multi-round or tournament series. Single-heat modes
+/// also store their only heat here so the run history is uniform.
+model SimulationHeat {
+  id                         String   @id @default(cuid())
+  runId                      String
+  round                      Int
+  heatIndex                  Int
+  bye                        Boolean  @default(false)
+  status                     String   @default("COMPLETED")
+  participantIdsJson         String
+  advancedParticipantIdsJson String
+  startTick                  Int
+  endTick                    Int
+  countdownTicks             Int      @default(0)
+  resultJson                 String
+  createdAt                  DateTime @default(now())
+
+  run SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, round, heatIndex])
+  @@index([runId])
 }
 
 model RenderJob {
@@ -364,6 +388,7 @@ model YouTubeUpload {
 | Race → RaceParticipant | 1:N | Cascade delete; unique `seedIndex` |
 | Track → Race | 1:N | Optional; `SetNull` on track delete |
 | Race → SimulationRun | 1:N | Cascade delete |
+| SimulationRun → SimulationHeat | 1:N | Cascade delete; unique `(runId, round, heatIndex)` |
 | SimulationRun → RenderJob | 1:N | `SetNull` if a run is removed |
 | RenderJob → VideoExport | 1:1 | Mandatory for completed jobs; cascade |
 | VideoExport → YouTubeUpload | 1:N | `SetNull` to keep upload history |
