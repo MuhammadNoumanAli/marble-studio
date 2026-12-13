@@ -556,6 +556,13 @@ function buildBridge(segment: Extract<TrackSegment, { type: "bridge" }>): Segmen
     meshes.push(
       box(vec(0, height + 0.32, z), vec(length, 0.14, 0.14), "hazard", `${segment.id}-rail-${z}`),
     );
+    // Rails are physical: a marble that reaches the deck edge must bounce back
+    // instead of rolling through a visual-only barrier.
+    colliders.push({
+      shape: "cuboid",
+      position: vec(0, height + 0.32, z),
+      halfExtents: vec(length / 2, 0.07, 0.07),
+    });
   }
   return {
     id: segment.id,

@@ -47,6 +47,29 @@ export interface ObstacleTransform {
   rotation: Quat;
 }
 
+/** A sensor overlap reported for the tick that just stepped. */
+export interface SensorTouch {
+  kind: "finish" | "elimination";
+  /** Track element id that owns the sensor. */
+  elementId: string;
+  /** Marble index in spawn (seedIndex) order. */
+  marbleIndex: number;
+}
+
+export interface MarbleState {
+  index: number;
+  position: Vec3;
+  rotation: Quat;
+  enabled: boolean;
+  sleeping: boolean;
+  speed: number;
+}
+
+interface RegisteredSensor {
+  kind: SensorTouch["kind"];
+  elementId: string;
+}
+
 interface ObstacleEntry {
   plan: ObstaclePlan;
   body: RAPIER.RigidBody;
@@ -183,7 +206,11 @@ export class PhysicsSimulation implements SimulationStepper {
   private readonly seedInput: SeedInput;
   private readonly obstacleRegistry: ObstacleRegistry;
   private world!: RAPIER.World;
+  private eventQueue!: RAPIER.EventQueue;
   private marbles: RAPIER.RigidBody[] = [];
+  private marbleHandles = new Map<number, number>();
+  private sensorHandles = new Map<number, RegisteredSensor>();
+  private pendingTouches: SensorTouch[] = [];
   private obstacles: ObstacleEntry[] = [];
   private elapsedSeconds = 0;
   private lastStepDurationMs = 0;
@@ -223,17 +250,72 @@ export class PhysicsSimulation implements SimulationStepper {
 
   reset(): void {
     this.world.free();
+    this.eventQueue.free();
     this.elapsedSeconds = 0;
     this.initializeWorld();
   }
 
   step(dtSeconds: number): void {
     const start = performance.now();
+    this.pendingTouches = [];
     this.elapsedSeconds += dtSeconds;
     this.updateObstacles();
     this.world.timestep = dtSeconds;
-    this.world.step();
+    this.world.step(this.eventQueue);
+    this.collectSensorTouches();
     this.lastStepDurationMs = performance.now() - start;
+  }
+
+  /**
+   * Sensor overlaps that began during the most recent step. Overlaps that are
+   * still active do not produce repeated events; a marble must leave and
+   * re-enter a sensor for it to fire again.
+   */
+  drainSensorTouches(): SensorTouch[] {
+    const touches = this.pendingTouches;
+    this.pendingTouches = [];
+    return touches;
+  }
+
+  /**
+   * Enables or disables one marble. Disabling freezes the body and removes it
+   * from collision, which is how finished and eliminated marbles leave the
+   * race without changing the body order or the deterministic build sequence.
+   */
+  setMarbleEnabled(index: number, enabled: boolean): void {
+    const body = this.marbles[index];
+    if (!body) {
+      throw new RangeError(`Marble ${index} does not exist`);
+    }
+    if (!enabled) {
+      body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+      body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+    }
+    body.setEnabled(enabled);
+  }
+
+  isMarbleEnabled(index: number): boolean {
+    const body = this.marbles[index];
+    if (!body) {
+      throw new RangeError(`Marble ${index} does not exist`);
+    }
+    return body.isEnabled();
+  }
+
+  marbleStates(): MarbleState[] {
+    return this.marbles.map((body, index) => {
+      const position = body.translation();
+      const rotation = body.rotation();
+      const velocity = body.linvel();
+      return {
+        index,
+        position: { x: position.x, y: position.y, z: position.z },
+        rotation: { x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w },
+        enabled: body.isEnabled(),
+        sleeping: body.isSleeping(),
+        speed: Math.hypot(velocity.x, velocity.y, velocity.z),
+      };
+    });
   }
 
   writeTransforms(out: Float32Array): void {
@@ -270,14 +352,22 @@ export class PhysicsSimulation implements SimulationStepper {
 
   dispose(): void {
     this.world.free();
+    this.eventQueue.free();
     this.marbles = [];
+    this.marbleHandles.clear();
+    this.sensorHandles.clear();
+    this.pendingTouches = [];
     this.obstacles = [];
   }
 
   private initializeWorld(): void {
     this.world = new RAPIER.World({ x: 0, y: this.gravity, z: 0 });
     this.world.timestep = 1 / 60;
+    this.eventQueue = new RAPIER.EventQueue(true);
     this.marbles = [];
+    this.marbleHandles = new Map();
+    this.sensorHandles = new Map();
+    this.pendingTouches = [];
     this.obstacles = [];
 
     if (this.track) {
@@ -323,7 +413,18 @@ export class PhysicsSimulation implements SimulationStepper {
       );
       for (const collider of build.colliders) {
         const desc = this.colliderDesc(collider, ARENA_FRICTION, ARENA_RESTITUTION);
-        this.world.createCollider(desc, body);
+        const handle = this.world.createCollider(desc, body).handle;
+        if (collider.sensor === true) {
+          const kind =
+            segment.type === "finish-line"
+              ? "finish"
+              : segment.type === "elimination-zone"
+                ? "elimination"
+                : null;
+          if (kind) {
+            this.sensorHandles.set(handle, { kind, elementId: segment.id });
+          }
+        }
       }
     }
 
@@ -408,7 +509,8 @@ export class PhysicsSimulation implements SimulationStepper {
         .setDensity(MARBLE_DENSITY)
         .setRestitution(MARBLE_RESTITUTION)
         .setFriction(MARBLE_FRICTION);
-      this.world.createCollider(collider, body);
+      const created = this.world.createCollider(collider, body);
+      this.marbleHandles.set(created.handle, index);
       this.marbles.push(body);
     }
   }
@@ -447,9 +549,30 @@ export class PhysicsSimulation implements SimulationStepper {
     desc.setFriction(collider.friction ?? defaultFriction);
     desc.setRestitution(collider.restitution ?? defaultRestitution);
     if (collider.sensor === true) {
-      desc.setSensor(true);
+      desc.setSensor(true).setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS);
     }
     return desc;
+  }
+
+  private collectSensorTouches(): void {
+    this.eventQueue.drainCollisionEvents((handle1, handle2, started) => {
+      if (!started) {
+        return;
+      }
+      const sensor = this.sensorHandles.get(handle1) ?? this.sensorHandles.get(handle2);
+      if (!sensor) {
+        return;
+      }
+      const marbleIndex = this.marbleHandles.get(handle1) ?? this.marbleHandles.get(handle2);
+      if (marbleIndex === undefined) {
+        return;
+      }
+      this.pendingTouches.push({
+        kind: sensor.kind,
+        elementId: sensor.elementId,
+        marbleIndex,
+      });
+    });
   }
 
   private addBoxCollider(body: RAPIER.RigidBody, box: ArenaBox): void {
