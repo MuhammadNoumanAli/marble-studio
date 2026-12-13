@@ -14,6 +14,10 @@ function raceStatusVariant(status: RaceStatus): "success" | "warning" | "seconda
   switch (status) {
     case "READY":
       return "success";
+    case "COMPLETED":
+      return "success";
+    case "SIMULATING":
+      return "warning";
     case "DRAFT":
       return "warning";
     case "ARCHIVED":

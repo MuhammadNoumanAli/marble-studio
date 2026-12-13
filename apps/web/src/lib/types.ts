@@ -125,9 +125,14 @@ export interface StoredRunResult extends RaceResult {
   configHash: string;
   fixedTimestep: number;
   trace: {
+    /** Combined checksum over the `.mst` file and the event sidecar. */
     checksum: string;
+    /** Combined bundle size: `.mst` bytes plus event sidecar bytes. */
     bytes: number;
     frameCount: number;
+    snapshotCount: number;
+    metadataBytes: number;
+    footerChecksum: string;
     dtSeconds: number;
   };
   eventCount: number;
@@ -151,9 +156,27 @@ export interface RaceRunSummary {
   finishedAt: string | null;
   traceUrl: string;
   eventsUrl: string;
+  eventsFileUrl: string;
+  heatsUrl: string;
   track: { id: string; name: string; configHash: string } | null;
   result: StoredRunResult | null;
   reused: boolean;
+}
+
+export interface SeriesHeatRecord {
+  id: string;
+  runId: string;
+  round: number;
+  heat: number;
+  bye: boolean;
+  status: string;
+  participantIds: string[];
+  advancedParticipantIds: string[];
+  startTick: number;
+  endTick: number;
+  countdownTicks: number;
+  result: RaceResult;
+  createdAt: string;
 }
 
 export interface RunEventRecord extends RaceEvent {

@@ -21,6 +21,7 @@ import type {
   RaceRunSummary,
   RaceSummary,
   RunEventRecord,
+  SeriesHeatRecord,
   TrackRecord,
 } from "./types";
 
@@ -71,6 +72,23 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   return (await response.json()) as T;
+}
+
+async function requestBinary(path: string, label: string): Promise<ArrayBuffer> {
+  const response = await fetch(`${API_ORIGIN}/api${path}`);
+  if (!response.ok) {
+    let message = `${label} request failed with status ${response.status}`;
+    try {
+      const payload = (await response.json()) as { message?: unknown };
+      if (typeof payload.message === "string") {
+        message = payload.message;
+      }
+    } catch {
+      // Keep the status-based message.
+    }
+    throw new ApiError(message, response.status);
+  }
+  return response.arrayBuffer();
 }
 
 export const api = {
@@ -145,21 +163,9 @@ export const api = {
     get: (id: string) => request<RaceRunSummary>(`/runs/${id}`),
     events: (id: string) =>
       request<{ runId: string; events: RunEventRecord[] }>(`/runs/${id}/events`),
-    trace: async (id: string): Promise<ArrayBuffer> => {
-      const response = await fetch(`${API_ORIGIN}/api/runs/${id}/trace`);
-      if (!response.ok) {
-        let message = `Trace request failed with status ${response.status}`;
-        try {
-          const payload = (await response.json()) as { message?: unknown };
-          if (typeof payload.message === "string") {
-            message = payload.message;
-          }
-        } catch {
-          // Keep the status-based message.
-        }
-        throw new ApiError(message, response.status);
-      }
-      return response.arrayBuffer();
-    },
+    heats: (id: string) => request<SeriesHeatRecord[]>(`/runs/${id}/heats`),
+    trace: (id: string) => requestBinary(`/runs/${id}/trace`, "Trace"),
+    /** Raw JSONL event sidecar used to verify the combined trace checksum. */
+    rawEvents: (id: string) => requestBinary(`/runs/${id}/events/raw`, "Trace events"),
   },
 };

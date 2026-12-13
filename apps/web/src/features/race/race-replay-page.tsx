@@ -17,8 +17,12 @@ import {
   TableRow,
 } from "@marble-studio/ui";
 import { getCountry, MIN_RACE_PARTICIPANTS, type TrackConfigV1 } from "@marble-studio/shared-types";
-import type { RaceStanding } from "@marble-studio/race-engine";
-import { readTrace, type ParsedTrace } from "@marble-studio/simulation-core";
+import type { RaceStanding, SeriesHeatResult } from "@marble-studio/race-engine";
+import {
+  interpolateTransforms,
+  verifyTraceBundle,
+  type ParsedTrace,
+} from "@marble-studio/simulation-core";
 import { TrackPreviewScene, disposeGlbObject, parseGlbObject } from "@marble-studio/three-engine";
 import {
   AlertTriangle,
@@ -56,6 +60,7 @@ import { ErrorBanner } from "../shared/error-banner";
 
 const DEFAULT_DT = 1 / 60;
 const SPEEDS = [0.25, 0.5, 1, 2, 4] as const;
+const NO_HEATS: SeriesHeatResult[] = [];
 
 const MODE_LABELS: Readonly<Record<string, string>> = {
   LAST_STANDING: "Last standing",
@@ -65,10 +70,68 @@ const MODE_LABELS: Readonly<Record<string, string>> = {
   TOURNAMENT: "Tournament",
 };
 
-/** Hides marbles after the tick where physics disabled their bodies. */
-function hiddenForTick(result: StoredRunResult | null, tick: number): ReadonlySet<number> {
+const EVENT_LABELS: Readonly<Record<string, string>> = {
+  "race.countdown": "Countdown",
+  "race.start": "Race started",
+  elimination: "Eliminated",
+  finish: "Crossed the finish line",
+  winner: "Race winner",
+  celebration: "Celebration",
+  "race.end": "Race ended",
+  "series.round": "Series round",
+  "series.heat": "Heat started",
+  "series.heat.end": "Heat complete",
+  "series.bye": "Bye",
+  "series.end": "Series complete",
+};
+
+/** The latest heat whose start tick has been reached; the first heat before any start. */
+function activeHeat(heats: readonly SeriesHeatResult[], tick: number): SeriesHeatResult | null {
+  if (heats.length === 0) {
+    return null;
+  }
+  let active = heats[0]!;
+  for (const heat of heats) {
+    if (tick >= heat.startTick) {
+      active = heat;
+    } else {
+      break;
+    }
+  }
+  return active;
+}
+
+/**
+ * Hides marbles physics has disabled. In series modes every marble not in the
+ * active heat is hidden too, because only that heat's roster is simulated.
+ */
+function hiddenForTick(
+  result: StoredRunResult | null,
+  heats: readonly SeriesHeatResult[],
+  tick: number,
+): ReadonlySet<number> {
   const hidden = new Set<number>();
   if (!result) {
+    return hidden;
+  }
+  if (heats.length > 0) {
+    const heat = activeHeat(heats, tick);
+    if (!heat) {
+      return hidden;
+    }
+    const allowed = new Set(heat.participantIds);
+    for (const standing of heat.standings) {
+      const offTick =
+        standing.finishedTick !== null ? standing.finishedTick : standing.eliminatedTick;
+      if (offTick !== null && tick >= offTick) {
+        hidden.add(standing.seedIndex);
+      }
+    }
+    for (const standing of result.standings) {
+      if (!allowed.has(standing.participantId)) {
+        hidden.add(standing.seedIndex);
+      }
+    }
     return hidden;
   }
   for (const standing of result.standings) {
@@ -81,43 +144,25 @@ function hiddenForTick(result: StoredRunResult | null, tick: number): ReadonlySe
   return hidden;
 }
 
-/** Writes the frame at `playhead` into `out`, interpolating positions and quaternions. */
-function writeInterpolatedFrame(
-  trace: ParsedTrace,
-  marbleCount: number,
-  playhead: number,
-  out: Float32Array,
-): void {
-  const stride = marbleCount * 7;
-  const last = trace.frameCount - 1;
-  const a = Math.max(0, Math.min(last, Math.floor(playhead)));
-  const b = Math.min(last, a + 1);
-  const alpha = Math.max(0, Math.min(1, playhead - a));
-  const frameA = trace.frames.subarray(a * stride, (a + 1) * stride);
-  const frameB = trace.frames.subarray(b * stride, (b + 1) * stride);
-  if (a === b || alpha <= 0) {
-    out.set(frameA);
+/**
+ * Writes the interpolated marble transforms at `playheadTicks` into `out`.
+ * Snapshots are spaced by `snapshotIntervalTicks`; positions lerp and
+ * quaternions use the shared shortest-arc slerp from simulation-core.
+ */
+function writeFrameAtTick(trace: ParsedTrace, playheadTicks: number, out: Float32Array): void {
+  if (trace.snapshotCount === 0) {
     return;
   }
-  for (let index = 0; index < marbleCount; index += 1) {
-    const offset = index * 7;
-    out[offset] = frameA[offset]! + (frameB[offset]! - frameA[offset]!) * alpha;
-    out[offset + 1] = frameA[offset + 1]! + (frameB[offset + 1]! - frameA[offset + 1]!) * alpha;
-    out[offset + 2] = frameA[offset + 2]! + (frameB[offset + 2]! - frameA[offset + 2]!) * alpha;
-    let qx = frameA[offset + 3]! + (frameB[offset + 3]! - frameA[offset + 3]!) * alpha;
-    let qy = frameA[offset + 4]! + (frameB[offset + 4]! - frameA[offset + 4]!) * alpha;
-    let qz = frameA[offset + 5]! + (frameB[offset + 5]! - frameA[offset + 5]!) * alpha;
-    let qw = frameA[offset + 6]! + (frameB[offset + 6]! - frameA[offset + 6]!) * alpha;
-    const length = Math.hypot(qx, qy, qz, qw) || 1;
-    qx /= length;
-    qy /= length;
-    qz /= length;
-    qw /= length;
-    out[offset + 3] = qx;
-    out[offset + 4] = qy;
-    out[offset + 5] = qz;
-    out[offset + 6] = qw;
-  }
+  const interval = Math.max(1, trace.snapshotIntervalTicks);
+  const stride = trace.marbleCount * 7;
+  const lastSnapshot = trace.snapshotCount - 1;
+  const position = Math.max(0, Math.min(trace.durationTicks, playheadTicks)) / interval;
+  const a = Math.min(lastSnapshot, Math.floor(position));
+  const b = Math.min(lastSnapshot, a + 1);
+  const alpha = a === b ? 0 : Math.max(0, Math.min(1, position - a));
+  const previous = trace.frames.subarray(a * stride, (a + 1) * stride);
+  const current = trace.frames.subarray(b * stride, (b + 1) * stride);
+  interpolateTransforms(previous, current, alpha, out);
 }
 
 function standingTime(standing: RaceStanding, durationSeconds: number, dt: number): string {
@@ -134,28 +179,7 @@ function standingTime(standing: RaceStanding, durationSeconds: number, dt: numbe
 }
 
 function eventLabel(event: RunEventRecord): string {
-  switch (event.type) {
-    case "race.countdown":
-      return "Countdown";
-    case "race.start":
-      return "Race started";
-    case "elimination":
-      return "Eliminated";
-    case "finish":
-      return "Crossed the finish line";
-    case "winner":
-      return "Race winner";
-    case "celebration":
-      return "Celebration";
-    case "race.end":
-      return "Race ended";
-    case "series.round":
-      return "Series round";
-    case "series.end":
-      return "Series complete";
-    default:
-      return event.type;
-  }
+  return EVENT_LABELS[event.type] ?? event.type;
 }
 
 function EventIcon({ type }: { type: RunEventRecord["type"] }) {
@@ -199,6 +223,7 @@ export function RaceReplayPage() {
   const colorsRef = useRef<string[]>([]);
   const marbleCountRef = useRef(0);
   const resultRef = useRef<StoredRunResult | null>(null);
+  const seriesRef = useRef<readonly SeriesHeatResult[]>(NO_HEATS);
   const playheadRef = useRef(0);
   const playingRef = useRef(false);
   const speedRef = useRef(1);
@@ -281,6 +306,7 @@ export function RaceReplayPage() {
 
   useEffect(() => {
     resultRef.current = result;
+    seriesRef.current = result?.series?.heats ?? NO_HEATS;
   }, [result]);
 
   useEffect(() => {
@@ -298,7 +324,7 @@ export function RaceReplayPage() {
   }, [selectedRunId]);
 
   useEffect(() => {
-    if (!run || run.status !== "COMPLETED") {
+    if (!run || run.status !== "COMPLETED" || !run.traceChecksum) {
       traceRef.current = null;
       setTrace(null);
       setTraceError(null);
@@ -309,20 +335,39 @@ export function RaceReplayPage() {
     setTraceLoading(true);
     setTraceError(null);
     setTrace(null);
-    api.runs
-      .trace(run.id)
-      .then(readTrace)
+
+    const expectedChecksum = run.traceChecksum;
+    const expectedTraceBytes = run.traceBytes ?? undefined;
+    const expectedFrames = run.frameCount;
+    const expectedDuration = run.durationTicks;
+    const expectedSnapshots = run.result?.trace.snapshotCount;
+    const participantCount = run.result?.standings.length;
+
+    // The stored checksum covers the `.mst` bytes plus the JSONL event sidecar,
+    // so both files are fetched and verified together before replay starts.
+    Promise.all([api.runs.trace(run.id), api.runs.rawEvents(run.id)])
+      .then(([mst, eventsBytes]) =>
+        verifyTraceBundle(mst, eventsBytes, {
+          checksum: expectedChecksum,
+          ...(expectedTraceBytes !== undefined ? { traceBytes: expectedTraceBytes } : {}),
+          ...(participantCount !== undefined ? { participantCount } : {}),
+        }),
+      )
       .then((parsed) => {
         if (!active) {
           return;
         }
-        if (run.frameCount !== null && parsed.frameCount !== run.frameCount) {
+        if (expectedFrames !== null && parsed.frameCount !== expectedFrames) {
           throw new Error("Trace frame count does not match the stored run");
         }
-        if (run.traceChecksum && parsed.checksum !== run.traceChecksum) {
-          throw new Error("Trace checksum does not match the stored run");
+        if (expectedDuration !== null && parsed.durationTicks !== expectedDuration) {
+          throw new Error("Trace duration does not match the stored run");
+        }
+        if (expectedSnapshots !== undefined && parsed.snapshotCount !== expectedSnapshots) {
+          throw new Error("Trace snapshot count does not match the stored run");
         }
         traceRef.current = parsed;
+        marbleCountRef.current = parsed.marbleCount;
         playheadRef.current = 0;
         setTick(0);
         setTrace(parsed);
@@ -340,7 +385,7 @@ export function RaceReplayPage() {
     return () => {
       active = false;
     };
-  }, [run?.id, run?.status, run?.frameCount, run?.traceChecksum]);
+  }, [run]);
 
   // The scene is rebuilt only for a new canvas or track; playback state lives in refs.
   useEffect(() => {
@@ -376,27 +421,28 @@ export function RaceReplayPage() {
       last = now;
       const currentTrace = traceRef.current;
       if (currentTrace) {
-        const lastFrame = Math.max(0, currentTrace.frameCount - 1);
+        const maxPlayhead = Math.max(0, currentTrace.durationTicks);
         if (playingRef.current) {
-          const nextTick = playheadRef.current + (delta / dt) * speedRef.current;
-          if (nextTick >= lastFrame) {
-            playheadRef.current = lastFrame;
+          const ticksPerSecond = 1 / Math.max(1e-6, currentTrace.dtSeconds);
+          const nextPlayhead = playheadRef.current + delta * ticksPerSecond * speedRef.current;
+          if (nextPlayhead >= maxPlayhead) {
+            playheadRef.current = maxPlayhead;
             playingRef.current = false;
             setPlaying(false);
           } else {
-            playheadRef.current = nextTick;
+            playheadRef.current = nextPlayhead;
           }
         }
-        const playhead = Math.max(0, Math.min(lastFrame, playheadRef.current));
-        const count = marbleCountRef.current;
+        const playhead = Math.max(0, Math.min(maxPlayhead, playheadRef.current));
+        const count = Math.min(marbleCountRef.current, currentTrace.marbleCount);
         if (count > 0) {
           if (sampleRef.current.length !== count * 7) {
             sampleRef.current = new Float32Array(count * 7);
           }
-          writeInterpolatedFrame(currentTrace, count, playhead, sampleRef.current);
+          writeFrameAtTick(currentTrace, playhead, sampleRef.current);
           scene.updateMarbles(
             sampleRef.current,
-            hiddenForTick(resultRef.current, Math.floor(playhead)),
+            hiddenForTick(resultRef.current, seriesRef.current, Math.floor(playhead)),
           );
         }
         if (now - lastUi > 100) {
@@ -474,26 +520,50 @@ export function RaceReplayPage() {
     [],
   );
 
-  const maxFrame = trace ? Math.max(0, trace.frameCount - 1) : 0;
-  const durationSeconds = result?.durationSeconds ?? maxFrame * dt;
-  const currentSeconds = Math.min(tick * dt, durationSeconds);
-  const countdownTicks = result ? Math.round(result.countdownSeconds / dt) : 0;
-  const countdownValue =
-    countdownTicks > 0 && tick < countdownTicks ? Math.ceil((countdownTicks - tick) / (1 / dt)) : 0;
+  const maxTick = trace ? Math.max(0, trace.durationTicks) : 0;
+  const simDt = trace?.dtSeconds ?? dt;
+  const durationSeconds = result?.durationSeconds ?? maxTick * simDt;
+  const tickNow = Math.min(tick, maxTick);
+  const currentSeconds = Math.min(tickNow * simDt, durationSeconds);
+  const seriesHeats = result?.series?.heats ?? NO_HEATS;
+  const currentHeat = useMemo(() => activeHeat(seriesHeats, tickNow), [seriesHeats, tickNow]);
+
+  const countdownValue = useMemo(() => {
+    if (!trace) {
+      return 0;
+    }
+    const windows: Array<{ start: number; ticks: number }> =
+      seriesHeats.length > 0
+        ? seriesHeats.map((heat) => ({ start: heat.startTick, ticks: heat.countdownTicks }))
+        : result
+          ? [{ start: 0, ticks: result.countdownTicks }]
+          : [];
+    for (const window of windows) {
+      if (window.ticks > 0 && tickNow >= window.start && tickNow < window.start + window.ticks) {
+        return Math.max(1, Math.ceil((window.start + window.ticks - tickNow) * simDt));
+      }
+    }
+    return 0;
+  }, [trace, seriesHeats, result, tickNow, simDt]);
 
   const liveBoard = useMemo(() => {
     if (!result) {
       return [];
     }
-    const marbleCount = trace?.marbleCount ?? 0;
-    const frameIndex = trace ? Math.max(0, Math.min(trace.frameCount - 1, tick)) : 0;
-    return result.standings
+    const standings = currentHeat ? currentHeat.standings : result.standings;
+    const allowed = currentHeat ? new Set(currentHeat.participantIds) : null;
+    const interval = trace ? Math.max(1, trace.snapshotIntervalTicks) : 1;
+    const frameIndex = trace
+      ? Math.min(trace.snapshotCount - 1, Math.floor(tickNow / interval))
+      : 0;
+    return standings
+      .filter((standing) => !allowed || allowed.has(standing.participantId))
       .map((standing) => {
-        const eliminated = standing.eliminatedTick !== null && tick >= standing.eliminatedTick;
-        const finished = standing.finishedTick !== null && tick >= standing.finishedTick;
+        const eliminated = standing.eliminatedTick !== null && tickNow >= standing.eliminatedTick;
+        const finished = standing.finishedTick !== null && tickNow >= standing.finishedTick;
         const y =
-          trace && marbleCount > 0 && !eliminated && !finished
-            ? (trace.frames[(frameIndex * marbleCount + standing.seedIndex) * 7 + 1] ?? null)
+          trace && trace.marbleCount > 0 && !eliminated && !finished
+            ? (trace.frames[(frameIndex * trace.marbleCount + standing.seedIndex) * 7 + 1] ?? null)
             : null;
         return { standing, eliminated, finished, y };
       })
@@ -515,20 +585,28 @@ export function RaceReplayPage() {
         }
         return left.standing.seedIndex - right.standing.seedIndex;
       });
-  }, [result, trace, tick]);
+  }, [result, currentHeat, trace, tickNow]);
 
   const visibleEvents = useMemo(() => {
     const events = eventsQuery.data?.events ?? [];
     return events
-      .filter((event) => event.tick <= tick)
+      .filter((event) => event.tick <= tickNow)
       .slice(-40)
       .reverse();
-  }, [eventsQuery.data, tick]);
+  }, [eventsQuery.data, tickNow]);
 
   const participantBySeed = useMemo(() => {
     const map = new Map<number, RaceParticipantRecord>();
     for (const participant of participants) {
       map.set(participant.seedIndex, participant);
+    }
+    return map;
+  }, [participants]);
+
+  const participantById = useMemo(() => {
+    const map = new Map<string, RaceParticipantRecord>();
+    for (const participant of participants) {
+      map.set(participant.id, participant);
     }
     return map;
   }, [participants]);
@@ -562,7 +640,7 @@ export function RaceReplayPage() {
     if (!trace) {
       return;
     }
-    if (!playing && playheadRef.current >= maxFrame) {
+    if (!playing && playheadRef.current >= maxTick) {
       playheadRef.current = 0;
       setTick(0);
     }
@@ -579,14 +657,15 @@ export function RaceReplayPage() {
     if (!trace) {
       return;
     }
-    playheadRef.current = maxFrame;
-    setTick(maxFrame);
+    playheadRef.current = maxTick;
+    setTick(maxTick);
     setPlaying(false);
   };
 
   const scrub = (value: number): void => {
-    playheadRef.current = value;
-    setTick(value);
+    const clamped = Math.max(0, Math.min(maxTick, value));
+    playheadRef.current = clamped;
+    setTick(clamped);
     setPlaying(false);
   };
 
@@ -724,7 +803,7 @@ export function RaceReplayPage() {
                 {runs.map((entry) => (
                   <option key={entry.id} value={entry.id}>
                     {formatDate(entry.createdAt)} · {entry.status}
-                    {entry.frameCount !== null ? ` · ${entry.frameCount} frames` : ""}
+                    {entry.durationTicks !== null ? ` · ${entry.durationTicks} ticks` : ""}
                   </option>
                 ))}
               </select>
@@ -798,7 +877,7 @@ export function RaceReplayPage() {
                 {traceLoading ? (
                   <div className="absolute inset-0 grid place-items-center bg-background/60 text-sm text-muted-foreground">
                     <span className="flex items-center gap-2">
-                      <Loader2 className="h-4 w-4 animate-spin" /> Loading trace…
+                      <Loader2 className="h-4 w-4 animate-spin" /> Verifying trace…
                     </span>
                   </div>
                 ) : null}
@@ -824,6 +903,16 @@ export function RaceReplayPage() {
                     <Gauge className="mr-1 h-3 w-3" aria-hidden="true" />
                     60 Hz
                   </Badge>
+                  {currentHeat ? (
+                    <Badge
+                      variant="outline"
+                      data-testid="race-current-heat"
+                      className="bg-background/70"
+                    >
+                      Round {currentHeat.round} · Heat {currentHeat.heat + 1}
+                      {currentHeat.bye ? " · BYE" : ""}
+                    </Badge>
+                  ) : null}
                 </div>
                 <div className="pointer-events-none absolute bottom-3 left-3 rounded-md bg-background/70 px-2 py-1 font-mono text-[11px]">
                   {currentSeconds.toFixed(2)} / {durationSeconds.toFixed(2)} s
@@ -887,17 +976,19 @@ export function RaceReplayPage() {
                   aria-label="Replay position"
                   data-testid="race-scrub"
                   min={0}
-                  max={maxFrame}
+                  max={maxTick}
                   step={1}
-                  value={Math.min(tick, maxFrame)}
+                  value={Math.min(tick, maxTick)}
                   disabled={!trace}
                   onChange={(event) => scrub(Number(event.target.value))}
                   className="w-full accent-[hsl(var(--primary))]"
                 />
                 <p data-testid="race-tick" className="text-[11px] text-muted-foreground">
-                  Tick {Math.min(tick, maxFrame).toLocaleString("en-US")} /{" "}
-                  {maxFrame.toLocaleString("en-US")}
-                  {trace ? ` · frame ${Math.min(tick, maxFrame) + 1} of ${trace.frameCount}` : ""}
+                  Tick {Math.min(tick, maxTick).toLocaleString("en-US")} /{" "}
+                  {maxTick.toLocaleString("en-US")}
+                  {trace
+                    ? ` · ${trace.snapshotCount.toLocaleString("en-US")} snapshots every ${trace.snapshotIntervalTicks} tick${trace.snapshotIntervalTicks === 1 ? "" : "s"}`
+                    : ""}
                 </p>
               </div>
             </Card>
@@ -914,6 +1005,9 @@ export function RaceReplayPage() {
                     {result.completionReason.replaceAll("_", " ").toLowerCase()} ·{" "}
                     {result.activeCount} active · {result.eliminatedCount} eliminated ·{" "}
                     {result.finishedCount} finished
+                    {result.series
+                      ? ` · ${result.series.roundsExecuted} rounds · ${result.series.heatCount} heats`
+                      : ""}
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
@@ -931,7 +1025,7 @@ export function RaceReplayPage() {
                       ) : null}
                       <div className="min-w-0">
                         <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
-                          Winner
+                          {result.series ? "Champion" : "Winner"}
                         </p>
                         <p className="truncate text-xl font-semibold">{winner.displayName}</p>
                         <p className="text-sm text-muted-foreground">
@@ -999,12 +1093,80 @@ export function RaceReplayPage() {
                 </CardContent>
               </Card>
             ) : null}
+
+            {seriesHeats.length > 0 && result?.series ? (
+              <Card data-testid="race-series">
+                <CardHeader className="pb-3">
+                  <CardTitle className="text-base">Series heats</CardTitle>
+                  <CardDescription>
+                    {result.series.roundsExecuted} rounds · {result.series.heatCount} heats · one
+                    winner advances from every heat.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Round</TableHead>
+                        <TableHead>Heat</TableHead>
+                        <TableHead>Marbles</TableHead>
+                        <TableHead>Winner</TableHead>
+                        <TableHead>Advanced</TableHead>
+                        <TableHead>Ticks</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {seriesHeats.map((heat) => {
+                        const heatWinner = heat.winnerId
+                          ? (participantById.get(heat.winnerId)?.displayName ?? heat.winnerId)
+                          : "—";
+                        const advancedNames = heat.advancedParticipantIds.map(
+                          (id) => participantById.get(id)?.displayName ?? id,
+                        );
+                        const isCurrent = currentHeat === heat;
+                        return (
+                          <TableRow
+                            key={`${heat.round}-${heat.heat}`}
+                            data-testid={`series-heat-${heat.round}-${heat.heat}`}
+                            className={isCurrent ? "bg-primary/5" : undefined}
+                          >
+                            <TableCell className="font-mono tabular-nums">{heat.round}</TableCell>
+                            <TableCell>
+                              <span className="flex items-center gap-1.5">
+                                {heat.heat + 1}
+                                {heat.bye ? (
+                                  <Badge variant="secondary" className="px-1.5 py-0 text-[9px]">
+                                    BYE
+                                  </Badge>
+                                ) : null}
+                              </span>
+                            </TableCell>
+                            <TableCell className="font-mono tabular-nums">
+                              {heat.participantIds.length}
+                            </TableCell>
+                            <TableCell className="max-w-[10rem] truncate">{heatWinner}</TableCell>
+                            <TableCell className="max-w-[12rem] truncate">
+                              {advancedNames.length > 0 ? advancedNames.join(", ") : "—"}
+                            </TableCell>
+                            <TableCell className="font-mono text-xs tabular-nums">
+                              {heat.startTick}–{heat.endTick}
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </CardContent>
+              </Card>
+            ) : null}
           </div>
 
           <div className="space-y-4">
             <Card>
               <CardHeader className="pb-3">
-                <CardTitle className="text-base">Live leaderboard</CardTitle>
+                <CardTitle className="text-base">
+                  {currentHeat ? `Round ${currentHeat.round} leaderboard` : "Live leaderboard"}
+                </CardTitle>
                 <CardDescription>
                   Finished marbles first, then active marbles by height, then eliminations.
                 </CardDescription>
@@ -1078,6 +1240,9 @@ export function RaceReplayPage() {
                         <EventIcon type={event.type} />
                         <span className="min-w-0 flex-1 truncate">
                           {eventLabel(event)}
+                          {event.round !== undefined ? (
+                            <span className="text-muted-foreground"> · R{event.round}</span>
+                          ) : null}
                           {participant ? (
                             <span className="text-muted-foreground">
                               {" "}
