@@ -1,29 +1,5 @@
 import { z } from "zod";
-import { JsonObjectSchema } from "./common.js";
-import {
-  TRACK_ENVIRONMENT_KEYS,
-  type TrackEnvironmentKey,
-} from "../track/environments.js";
-
-export const TrackCreateSchema = z.object({
-  name: z.string().trim().min(1, "Name is required").max(120, "Name is too long"),
-  description: z.string().trim().max(2000, "Description is too long").default(""),
-  config: JsonObjectSchema.optional(),
-});
-
-export const TrackUpdateSchema = z
-  .object({
-    name: z.string().trim().min(1, "Name is required").max(120, "Name is too long").optional(),
-    description: z.string().trim().max(2000, "Description is too long").optional(),
-    config: JsonObjectSchema.optional(),
-  })
-  .refine((value) => Object.keys(value).length > 0, {
-    message: "At least one field is required",
-  });
-
-export type TrackCreateInput = z.input<typeof TrackCreateSchema>;
-export type TrackCreate = z.output<typeof TrackCreateSchema>;
-export type TrackUpdate = z.output<typeof TrackUpdateSchema>;
+import { TRACK_ENVIRONMENT_KEYS, type TrackEnvironmentKey } from "../track/environments.js";
 
 export const Vec3Schema = z.object({
   x: z.number().finite(),
@@ -165,10 +141,7 @@ export const TrackObstacleInstanceSchema = z.object({
   key: z.string().trim().min(1, "Obstacle key is required").max(60),
   position: positionSchema,
   rotationYawDegrees: yawSchema,
-  parameters: z.record(
-    z.string(),
-    z.union([z.number().finite(), z.boolean()]),
-  ),
+  parameters: z.record(z.string(), z.union([z.number().finite(), z.boolean()])),
 });
 
 export type TrackObstacleInstance = z.output<typeof TrackObstacleInstanceSchema>;
@@ -232,3 +205,27 @@ export function createEmptyTrackConfig(
     models: [],
   };
 }
+
+/**
+ * Track writes carry a complete `TrackConfigV1`; leaving the config out is
+ * allowed only when creating a track, which starts from an empty document.
+ */
+export const TrackCreateSchema = z.object({
+  name: z.string().trim().min(1, "Name is required").max(120, "Name is too long"),
+  description: z.string().trim().max(2000, "Description is too long").default(""),
+  config: TrackConfigV1Schema.optional(),
+});
+
+export const TrackUpdateSchema = z
+  .object({
+    name: z.string().trim().min(1, "Name is required").max(120, "Name is too long").optional(),
+    description: z.string().trim().max(2000, "Description is too long").optional(),
+    config: TrackConfigV1Schema.optional(),
+  })
+  .refine((value) => Object.keys(value).length > 0, {
+    message: "At least one field is required",
+  });
+
+export type TrackCreateInput = z.input<typeof TrackCreateSchema>;
+export type TrackCreate = z.output<typeof TrackCreateSchema>;
+export type TrackUpdate = z.output<typeof TrackUpdateSchema>;

@@ -1,8 +1,4 @@
-import {
-  TrackSegmentSchema,
-  type TrackSegment,
-  type TrackSegmentType,
-} from "../schemas/track.js";
+import { TrackSegmentSchema, type TrackSegment, type TrackSegmentType } from "../schemas/track.js";
 import type { Vec3 } from "../simulation/arena.js";
 
 export interface SegmentParameterField {
@@ -192,6 +188,25 @@ export function nextElementId(prefix: string, existingIds: Iterable<string>): st
     index += 1;
   }
   return `${prefix}-${index}`;
+}
+
+/**
+ * Snaps a scalar to a builder grid. Non-positive steps disable snapping.
+ * The result is rounded to 6 decimals so 0.1 grids never surface float dust.
+ */
+export function snapToStep(value: number, step: number): number {
+  if (!Number.isFinite(step) || step <= 0) {
+    return value;
+  }
+  return Math.round(Math.round(value / step) * step * 1e6) / 1e6;
+}
+
+export function snapPosition(position: Vec3, step: number): Vec3 {
+  return {
+    x: snapToStep(position.x, step),
+    y: snapToStep(position.y, step),
+    z: snapToStep(position.z, step),
+  };
 }
 
 export function nextElementNumber(existingIds: Iterable<string>): number {
