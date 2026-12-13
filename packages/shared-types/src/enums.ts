@@ -17,6 +17,8 @@ export type RaceType = (typeof RaceType)[keyof typeof RaceType];
 export const RaceStatus = {
   DRAFT: "DRAFT",
   READY: "READY",
+  SIMULATING: "SIMULATING",
+  COMPLETED: "COMPLETED",
   ARCHIVED: "ARCHIVED",
 } as const;
 export type RaceStatus = (typeof RaceStatus)[keyof typeof RaceStatus];

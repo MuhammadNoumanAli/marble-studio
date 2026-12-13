@@ -10,7 +10,7 @@ export const RaceTypeSchema = z.enum([
   "TOURNAMENT",
 ]);
 
-export const RaceStatusSchema = z.enum(["DRAFT", "READY", "ARCHIVED"]);
+export const RaceStatusSchema = z.enum(["DRAFT", "READY", "SIMULATING", "COMPLETED", "ARCHIVED"]);
 
 export const EliminationModeSchema = z.enum(["FALL_BELOW_Y", "ZONE_ONLY", "NONE"]);
 
@@ -25,6 +25,8 @@ export const RaceRulesOverrideSchema = z
     maxDurationSec: z.number().finite().min(5).max(900).optional(),
     countdownSec: z.number().finite().min(0).max(10).optional(),
     rounds: z.number().int().min(1).max(8).optional(),
+    /** Maximum marbles per tournament heat; each heat advances one winner. */
+    tournamentHeatSize: z.number().int().min(2).max(16).optional(),
     finishLineRequired: z.boolean().optional(),
   })
   .strict();
