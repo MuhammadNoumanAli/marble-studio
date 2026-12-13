@@ -1,4 +1,14 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Put } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Put,
+} from "@nestjs/common";
 import {
   IdSchema,
   RaceCreateSchema,
@@ -8,12 +18,27 @@ import {
   type RaceParticipantsReplace,
   type RaceUpdate,
 } from "@marble-studio/shared-types";
+import { getRaceTemplate, listRaceTemplates } from "@marble-studio/race-engine";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.js";
 import { RacesService } from "./races.service.js";
 
 @Controller()
 export class RacesController {
   constructor(private readonly races: RacesService) {}
+
+  @Get("race-templates")
+  listTemplates() {
+    return listRaceTemplates();
+  }
+
+  @Get("race-templates/:key")
+  getTemplate(@Param("key") key: string) {
+    const template = getRaceTemplate(key);
+    if (!template) {
+      throw new NotFoundException(`Race template "${key}" was not found`);
+    }
+    return template;
+  }
 
   @Get("projects/:projectId/races")
   listForProject(@Param("projectId", new ZodValidationPipe(IdSchema)) projectId: string) {

@@ -10,6 +10,7 @@ import { ProjectsModule } from "./modules/projects/projects.module.js";
 import { RacesModule } from "./modules/races/races.module.js";
 import { RealtimeModule } from "./modules/realtime/realtime.module.js";
 import { SettingsModule } from "./modules/settings/settings.module.js";
+import { SimulationModule } from "./modules/simulation/simulation.module.js";
 import { TracksModule } from "./modules/tracks/tracks.module.js";
 
 @Module({
@@ -25,6 +26,7 @@ import { TracksModule } from "./modules/tracks/tracks.module.js";
     DashboardModule,
     ProjectsModule,
     RacesModule,
+    SimulationModule,
     TracksModule,
     MediaModule,
     ObstaclesModule,

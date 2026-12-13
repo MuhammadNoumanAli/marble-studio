@@ -3,7 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { COUNTRIES, TRACK_SEGMENT_TYPES, createTrackSegment } from "@marble-studio/shared-types";
+import {
+  COUNTRIES,
+  TRACK_ENVIRONMENT_KEYS,
+  TRACK_SEGMENT_TYPES,
+  createTrackSegment,
+  type TrackSegment,
+} from "@marble-studio/shared-types";
 import { createObstacleInstance, obstacleKeys } from "@marble-studio/obstacle-library";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -124,6 +130,10 @@ function validGlbJson(): Record<string, unknown> {
     scenes: [{ nodes: [0] }],
     nodes: [{ mesh: 0 }],
     meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 36 },
+      { buffer: 0, byteOffset: 36, byteLength: 6 },
+    ],
     accessors: [
       {
         bufferView: 0,
@@ -426,6 +436,52 @@ describe("Marble Studio API", () => {
     await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
   });
 
+  it("accepts every track environment and rejects unknown keys", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Environment Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    for (const environment of TRACK_ENVIRONMENT_KEYS) {
+      const created = await request(baseUrl)
+        .post(`/api/projects/${projectId}/tracks`)
+        .send({
+          name: `${environment} track`,
+          config: {
+            version: 1,
+            environment,
+            segments: [createTrackSegment("straight", `${environment}-start`)],
+            obstacles: [],
+            models: [],
+          },
+        })
+        .expect(201);
+      expect(created.body.configHash).toMatch(/^[0-9a-f]{64}$/);
+      const reloaded = await request(baseUrl).get(`/api/tracks/${created.body.id}`).expect(200);
+      expect(JSON.parse(reloaded.body.configJson).environment).toBe(environment);
+    }
+
+    const rejected = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({
+        name: "Unknown environment",
+        config: {
+          version: 1,
+          environment: "underwater",
+          segments: [createTrackSegment("straight", "bad-start")],
+          obstacles: [],
+          models: [],
+        },
+      })
+      .expect(400);
+    expect(rejected.body.details).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: "config.environment" })]),
+    );
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
   it("validates GLB uploads, stores valid models and serves them back", async () => {
     const project = await request(baseUrl)
       .post("/api/projects")
@@ -474,5 +530,290 @@ describe("Marble Studio API", () => {
     // Media rows detach from the project instead of cascading, because the
     // schema treats assets as reusable library entries.
     await request(baseUrl).get(`/api/media/${upload.body.mediaAsset.id}`).expect(200);
+  });
+
+  it("serves the six race templates and rejects unknown keys", async () => {
+    const list = await request(baseUrl).get("/api/race-templates").expect(200);
+    expect(list.body).toHaveLength(6);
+    expect(list.body.map((entry: { key: string }) => entry.key)).toEqual(
+      expect.arrayContaining([
+        "20-countries-extreme",
+        "50-countries-survival",
+        "100-countries-ultimate",
+        "last-country-standing",
+        "impossible-obstacle-challenge",
+        "world-championship",
+      ]),
+    );
+    const template = await request(baseUrl)
+      .get("/api/race-templates/world-championship")
+      .expect(200);
+    expect(template.body).toMatchObject({
+      version: 1,
+      mode: "TOURNAMENT",
+      participantCount: 32,
+    });
+    await request(baseUrl).get("/api/race-templates/not-a-template").expect(404);
+  });
+
+  it("simulates a saved 10-country track race, persists results and reuses runs", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Race Engine Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const finishLine = createTrackSegment("finish-line", "finish-1", {
+      x: 0,
+      y: 0.05,
+      z: 0,
+    }) as Extract<TrackSegment, { type: "finish-line" }>;
+    finishLine.parameters.width = 10;
+    finishLine.parameters.depth = 6;
+    finishLine.parameters.height = 0.1;
+    const hammer = createObstacleInstance("rotating-hammer", "hammer-1", { x: 6, y: 1.1, z: 6 });
+    const track = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({
+        name: "Finish Arena",
+        config: {
+          version: 1,
+          environment: "stadium",
+          segments: [finishLine],
+          obstacles: [hammer],
+          models: [],
+        },
+      })
+      .expect(201);
+    const trackId = track.body.id as string;
+
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({
+        name: "Ten Country Opener",
+        seed: "0123456789abcdef",
+        trackId,
+        templateKey: "impossible-obstacle-challenge",
+        config: {
+          rules: {
+            maxDurationSec: 30,
+            finishLineRequired: true,
+            eliminationMode: "NONE",
+            countdownSec: 0,
+          },
+        },
+      })
+      .expect(201);
+    const raceId = race.body.id as string;
+    expect(race.body.raceType).toBe("FINISH_LINE");
+    expect(race.body.trackId).toBe(trackId);
+    expect(race.body.configJson).toContain('"templateKey":"impossible-obstacle-challenge"');
+
+    const participants = COUNTRIES.slice(0, 10).map((country, index) => ({
+      countryCode: country.code,
+      colorPrimary: `#${(0x101010 + index * 0x030303).toString(16).padStart(6, "0").slice(-6)}`,
+      colorSecondary: "#445566",
+      marbleSize: 0.2,
+      marbleMass: 1,
+      material: "glass" as const,
+    }));
+    await request(baseUrl)
+      .put(`/api/races/${raceId}/participants`)
+      .send({ participants })
+      .expect(200);
+
+    const first = await request(baseUrl).post(`/api/races/${raceId}/simulate`).send({}).expect(201);
+    expect(first.body.status).toBe("COMPLETED");
+    expect(first.body.reused).toBe(false);
+    expect(first.body.traceChecksum).toMatch(/^[0-9a-f]{64}$/);
+    expect(first.body.frameCount).toBeGreaterThan(1);
+    expect(first.body.durationTicks).toBe(first.body.frameCount - 1);
+    expect(first.body.result.completionReason).toBe("ALL_FINISHED");
+    expect(first.body.result.standings).toHaveLength(10);
+    expect(first.body.result.finishedCount).toBe(10);
+    const winner = first.body.result.winner;
+    expect(winner).toMatchObject({ placement: 1, status: "WINNER" });
+    expect(
+      first.body.result.standings.map((entry: { placement: number }) => entry.placement),
+    ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    const trace = await fetch(`${baseUrl}${first.body.traceUrl}`);
+    expect(trace.status).toBe(200);
+    expect(trace.headers.get("content-type")).toContain("application/octet-stream");
+    expect(trace.headers.get("x-trace-checksum")).toBe(first.body.traceChecksum);
+    const traceBytes = Buffer.from(await trace.arrayBuffer());
+    expect(traceBytes.byteLength).toBe(first.body.traceBytes);
+    expect(traceBytes.subarray(0, 4).toString("ascii")).toBe("MST1");
+
+    const events = await request(baseUrl).get(first.body.eventsUrl).expect(200);
+    const eventTypes = events.body.events.map((entry: { type: string }) => entry.type);
+    expect(eventTypes).toContain("finish");
+    expect(eventTypes).toContain("winner");
+    expect(eventTypes).toContain("celebration");
+    expect(eventTypes).toContain("race.end");
+    expect(eventTypes).not.toContain("elimination");
+    expect(
+      events.body.events.filter((entry: { type: string }) => entry.type === "finish"),
+    ).toHaveLength(10);
+
+    const results = await request(baseUrl).get(`/api/races/${raceId}/participants`).expect(200);
+    const placements = results.body
+      .map((row: { placement: number }) => row.placement)
+      .sort((a: number, b: number) => a - b);
+    expect(placements).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(results.body.filter((row: { isWinner: boolean }) => row.isWinner)).toHaveLength(1);
+    expect(
+      results.body.every((row: { eliminatedTick: number | null }) => row.eliminatedTick === null),
+    ).toBe(true);
+
+    const reused = await request(baseUrl)
+      .post(`/api/races/${raceId}/simulate`)
+      .send({})
+      .expect(201);
+    expect(reused.body.reused).toBe(true);
+    expect(reused.body.id).toBe(first.body.id);
+    expect(reused.body.traceChecksum).toBe(first.body.traceChecksum);
+
+    const forced = await request(baseUrl)
+      .post(`/api/races/${raceId}/simulate`)
+      .send({ force: true })
+      .expect(201);
+    expect(forced.body.reused).toBe(false);
+    expect(forced.body.id).not.toBe(first.body.id);
+    expect(forced.body.traceChecksum).toBe(first.body.traceChecksum);
+    expect(forced.body.result.standings).toEqual(first.body.result.standings);
+
+    const runs = await request(baseUrl).get(`/api/races/${raceId}/runs`).expect(200);
+    expect(runs.body.length).toBeGreaterThanOrEqual(2);
+    const run = await request(baseUrl).get(`/api/runs/${first.body.id}`).expect(200);
+    expect(run.body.race).toMatchObject({ id: raceId, trackId });
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("detects elimination-zone falls, prevents duplicates and reports no winner", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Elimination Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const hole = createTrackSegment("elimination-zone", "hole-1", {
+      x: 0,
+      y: 6.5,
+      z: 0,
+    }) as Extract<TrackSegment, { type: "elimination-zone" }>;
+    hole.parameters.radius = 10;
+    hole.parameters.height = 2;
+    const track = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({
+        name: "Hole Arena",
+        config: { version: 1, environment: "space", segments: [hole], obstacles: [], models: [] },
+      })
+      .expect(201);
+
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({
+        name: "Falling Six",
+        seed: "fedcba9876543210",
+        trackId: track.body.id,
+        config: { rules: { maxDurationSec: 15, eliminationMode: "FALL_BELOW_Y" } },
+      })
+      .expect(201);
+    const raceId = race.body.id as string;
+    await request(baseUrl)
+      .put(`/api/races/${raceId}/participants`)
+      .send({
+        participants: COUNTRIES.slice(10, 16).map((country, index) => ({
+          countryCode: country.code,
+          colorPrimary: `#${(0x203040 + index * 0x010101).toString(16).padStart(6, "0").slice(-6)}`,
+          colorSecondary: "#556677",
+          marbleSize: 0.2,
+          marbleMass: 1,
+          material: "glass" as const,
+        })),
+      })
+      .expect(200);
+
+    const run = await request(baseUrl).post(`/api/races/${raceId}/simulate`).send({}).expect(201);
+    expect(run.body.status).toBe("COMPLETED");
+    expect(run.body.result.winner).toBeNull();
+    expect(run.body.result.completionReason).toBe("ELIMINATED_ALL");
+    expect(run.body.result.eliminatedCount).toBe(6);
+    expect(
+      run.body.result.standings.every(
+        (entry: { status: string; eliminatedTick: number | null }) =>
+          entry.status === "ELIMINATED" && entry.eliminatedTick !== null,
+      ),
+    ).toBe(true);
+
+    const events = await request(baseUrl).get(run.body.eventsUrl).expect(200);
+    const eliminations = events.body.events.filter(
+      (entry: { type: string }) => entry.type === "elimination",
+    );
+    expect(eliminations).toHaveLength(6);
+    expect(
+      new Set(eliminations.map((entry: { participantId: string }) => entry.participantId)).size,
+    ).toBe(6);
+    expect(events.body.events.map((entry: { type: string }) => entry.type)).not.toContain("winner");
+
+    const results = await request(baseUrl).get(`/api/races/${raceId}/participants`).expect(200);
+    expect(results.body.every((row: { isWinner: boolean }) => row.isWinner === false)).toBe(true);
+    expect(results.body.every((row: { eliminatedTick: number }) => row.eliminatedTick > 0)).toBe(
+      true,
+    );
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("rejects simulation without a track, without a roster or with bad rules", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Simulation Guards" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const withoutTrack = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({ name: "No Track" })
+      .expect(201);
+    await request(baseUrl)
+      .put(`/api/races/${withoutTrack.body.id}/participants`)
+      .send({
+        participants: COUNTRIES.slice(0, 2).map((country) => ({
+          countryCode: country.code,
+          colorPrimary: "#112233",
+          colorSecondary: "#445566",
+          marbleSize: 0.2,
+          marbleMass: 1,
+          material: "glass" as const,
+        })),
+      })
+      .expect(200);
+    const noTrack = await request(baseUrl)
+      .post(`/api/races/${withoutTrack.body.id}/simulate`)
+      .send({})
+      .expect(400);
+    expect(noTrack.body.message).toContain("no track");
+
+    const emptyRoster = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({ name: "No Roster" })
+      .expect(201);
+    const noRoster = await request(baseUrl)
+      .post(`/api/races/${emptyRoster.body.id}/simulate`)
+      .send({})
+      .expect(400);
+    expect(noRoster.body.message).toContain("at least 2 participants");
+
+    const templateProject = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({ name: "Unknown Template", templateKey: "does-not-exist" })
+      .expect(400);
+    expect(templateProject.body.message).toContain("Unknown race template");
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
   });
 });

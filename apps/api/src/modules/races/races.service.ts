@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import {
   canonicalHash,
   canonicalize,
@@ -10,6 +10,7 @@ import {
   type RaceParticipantsReplace,
   type RaceUpdate,
 } from "@marble-studio/shared-types";
+import { getRaceTemplate, raceTemplateConfig } from "@marble-studio/race-engine";
 import { PrismaService } from "../../prisma/prisma.service.js";
 
 interface ParticipantRow {
@@ -22,6 +23,9 @@ interface ParticipantRow {
   colorPrimary: string;
   colorSecondary: string | null;
   appearanceJson: string;
+  placement: number | null;
+  eliminatedTick: number | null;
+  isWinner: boolean;
 }
 
 function readMaterial(appearanceJson: string): MarbleMaterial {
@@ -50,6 +54,9 @@ function toParticipant(row: ParticipantRow) {
     colorPrimary: row.colorPrimary,
     colorSecondary: row.colorSecondary,
     material: readMaterial(row.appearanceJson),
+    placement: row.placement,
+    eliminatedTick: row.eliminatedTick,
+    isWinner: row.isWinner,
   };
 }
 
@@ -71,6 +78,16 @@ export class RacesService {
     const race = await this.prisma.race.findUnique({ where: { id }, select: { id: true } });
     if (!race) {
       throw new NotFoundException(`Race ${id} was not found`);
+    }
+  }
+
+  private async ensureProjectTrack(projectId: string, trackId: string): Promise<void> {
+    const track = await this.prisma.track.findUnique({
+      where: { id: trackId },
+      select: { id: true, projectId: true },
+    });
+    if (!track || track.projectId !== projectId) {
+      throw new NotFoundException(`Track ${trackId} was not found in this project`);
     }
   }
 
@@ -104,15 +121,35 @@ export class RacesService {
   async create(projectId: string, input: RaceCreate) {
     await this.ensureProject(projectId);
 
+    const template = input.templateKey ? getRaceTemplate(input.templateKey) : null;
+    if (input.templateKey && !template) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: "Bad Request",
+        message: `Unknown race template "${input.templateKey}"`,
+      });
+    }
+    if (input.trackId) {
+      await this.ensureProjectTrack(projectId, input.trackId);
+    }
+
     const seed = input.seed ?? randomBytes(8).toString("hex");
-    const config = input.config ?? { version: 1, raceType: input.raceType };
+    const raceType = template?.mode ?? input.raceType;
+    const config: Record<string, unknown> = {
+      ...(template ? raceTemplateConfig(template) : {}),
+      ...(input.config ?? {}),
+      version: 1,
+      raceType,
+      ...(template ? { templateKey: template.key } : {}),
+    };
 
     return this.prisma.race.create({
       data: {
         projectId,
+        trackId: input.trackId ?? null,
         name: input.name,
         description: input.description,
-        raceType: input.raceType,
+        raceType,
         seed,
         configJson: canonicalize(config),
         configHash: await canonicalHash(config),
@@ -125,13 +162,23 @@ export class RacesService {
   }
 
   async update(id: string, input: RaceUpdate) {
-    await this.ensureRace(id);
+    const existing = await this.prisma.race.findUnique({
+      where: { id },
+      select: { id: true, projectId: true },
+    });
+    if (!existing) {
+      throw new NotFoundException(`Race ${id} was not found`);
+    }
+    if (input.trackId !== undefined && input.trackId !== null) {
+      await this.ensureProjectTrack(existing.projectId, input.trackId);
+    }
 
     const data: {
       name?: string;
       description?: string;
       raceType?: string;
       status?: string;
+      trackId?: string | null;
       configJson?: string;
       configHash?: string;
     } = {};
@@ -147,6 +194,9 @@ export class RacesService {
     }
     if (input.status !== undefined) {
       data.status = input.status;
+    }
+    if (input.trackId !== undefined) {
+      data.trackId = input.trackId;
     }
     if (input.config !== undefined) {
       data.configJson = canonicalize(input.config);
