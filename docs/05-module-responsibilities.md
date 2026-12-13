@@ -65,8 +65,13 @@ Owns the race **configuration**, not the race **rules implementation**.
 - Flag texture pipeline: 512×288 PNG per country, mapped onto a sphere with correct
   orientation; material presets (glass, glossy, matte) and secondary color.
 - Custom colors/appearance per participant, within validated ranges.
-- Marble identity is persisted on `RaceParticipant` (country code + appearance snapshot), so a
-  catalog update cannot silently change a saved race.
+- Marble identity is snapshotted per participant: `countryCode`, `displayName`, `seedIndex`,
+  `marbleSize`, `marbleMass`, `colorPrimary`, `colorSecondary` and the `material` stored in
+  `appearanceJson`, duplicated in `Race.configJson`. Flag artwork, its texture path and the
+  native `aspect` are **not** snapshotted; they are resolved from the live country catalog and
+  `assets/flags` at render time. Regenerating flags can therefore change how a saved race
+  looks, while its colors, size, mass and material stay fixed; catalog codes are validated
+  only when the roster is saved.
 - Acceptance: all catalog entries render without missing textures; selection UI is keyboard
   accessible; texture orientation is verified on a test grid.
 

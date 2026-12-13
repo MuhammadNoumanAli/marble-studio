@@ -150,6 +150,7 @@ Source assets are 512×288 PNG flags (Section 2.6). The atlas is a render-time s
 | Grid | 8×8 = 64 slots per atlas |
 | Atlas size | 2048×1152 RGBA ≈ 9.0 MiB, ≈ 12 MiB with mipmaps |
 | Atlases for 100 countries | 2 (64 + 36 used slots) |
+| Atlases for the full 250-country catalog | 4 (64 + 64 + 64 + 58 used slots) |
 | Max countries per atlas | 64, hard limit |
 
 The atlas is non-power-of-two (2048×1152), so mipmapped sampling requires WebGL2. The render
@@ -162,6 +163,11 @@ ratio. Countries whose flag is not 16:9 (for example Switzerland, Nepal, Qatar) 
 bars; the flag itself is never stretched. A 2 px gutter and clamped UVs prevent mip bleeding
 between cells.
 
+The catalog carries each flag's native width/height ratio (`aspect`), measured from the source
+SVG viewBox during generation. In the current 250-country catalog the range is 0.82 (Nepal) to
+2.545 (Qatar), with Switzerland and Vatican City at 1:1. Atlas planning, the UV content box and
+the sphere band all use that stored aspect rather than re-measuring the rasterized PNG.
+
 Per marble render metadata, computed once at scene build and never stored in race results:
 
 ```
@@ -169,11 +175,14 @@ Per marble render metadata, computed once at scene build and never stored in rac
 ```
 
 `aspectScale` lets the marble shader compensate the flag's aspect on the sphere's visible band;
-the remaining longitude uses the secondary color. The implementation must be validated on a
-texture-orientation test grid in Phase 3.
+the remaining longitude uses the secondary color. The implementation was validated on the
+Phase 3 Flag Lab texture-orientation grid.
 
-Atlas assignment is deterministic: participants sorted by `seedIndex` fill atlas 0, then atlas 1.
-It is a rendering concern only and cannot change race outcomes.
+Atlas assignment is deterministic and follows the caller's list order. The Flag Lab enumerates
+the catalog order, so its 250 flags fill four atlases. A race sorts participants by `seedIndex`
+and fills atlas 0, then at most atlas 1 for the 100-participant cap. Slot order is a
+rendering concern only and cannot change race outcomes; it is not stored in the race config or
+the trace.
 
 ### 8.3.2 Batching and draw calls
 
@@ -196,8 +205,12 @@ It is a rendering concern only and cannot change race outcomes.
 - Above 20 participants: blob decals, no shadow-map casting from marbles.
 - 11–20 participants: 1024 shadow map; ≤ 10 participants: 2048 only if measured within budget.
 - Shadow maps do not update while paused; `renderer.shadowMap.autoUpdate` is managed explicitly.
-- Materials use MeshStandardMaterial or MeshPhysicalMaterial only where measured affordable.
-  Clearcoat on 100 marbles is not a default.
+- Marble materials use `MeshPhysicalMaterial` with clearcoat presets: glass (clearcoat 1.0,
+  roughness 0.08), glossy (clearcoat 0.5, roughness 0.3) and matte (clearcoat 0, roughness 0.88).
+  These presets are used at every participant count. Transmission is not used: it requires a
+  backdrop and is materially more expensive, so it remains a measured option rather than the
+  default. If 100-marble measurements show clearcoat as the bottleneck, the preset values are
+  the tuning point.
 
 ### 8.3.4 Renderer settings
 
@@ -1166,7 +1179,8 @@ These are unknown until measured and must not be presented as solved:
    `-framerate`, B-frame ordering and SPS/PPS stability across encoder instances must be verified
    by 8.7.7 and by frame count and duration on every job.
 10. **Flag atlas quality.** Aspect-preserving packing and sphere mapping may look poor at the
-    poles; the Phase 3 orientation grid decides material/shader adjustments.
+    poles. Phase 3 validated orientation on the Flag Lab grid; pole and seam appearance remain
+    a visual review item for later camera work.
 11. **Driver variance.** Intel driver updates can change WebGL/encoder behavior; probes re-run at
     startup and benchmark entries record the environment.
 12. **Cross-session encoder parameter stability.** Chrome may choose different SPS/PPS for a new

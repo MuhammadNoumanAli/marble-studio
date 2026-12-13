@@ -5,8 +5,9 @@ future migration, not the initial target.
 
 ## 4.1 Prisma 7 setup
 
-Prisma 7 requires a driver adapter and an explicit generated-client output. The API is
-CommonJS (Nest), so the generator uses `moduleFormat = "cjs"`.
+Prisma 7 requires a driver adapter and an explicit generated-client output. The API is ESM
+(NestJS 12 with `"type": "module"` and NodeNext resolution), so the generator uses
+`moduleFormat = "esm"` and generated imports keep `.js` specifiers.
 
 `apps/api/prisma.config.ts`:
 
@@ -31,7 +32,7 @@ export default defineConfig({
 import { Injectable, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
-import { PrismaClient } from "../generated/prisma/client";
+import { PrismaClient } from "../generated/prisma/client.js";
 
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
@@ -80,7 +81,7 @@ depends on SQLite-specific SQL beyond startup PRAGMAs.
 generator client {
   provider     = "prisma-client"
   output       = "../src/generated/prisma"
-  moduleFormat = "cjs"
+  moduleFormat = "esm"
   runtime      = "nodejs"
 }
 
@@ -248,7 +249,7 @@ model RenderJob {
   export        VideoExport?
 
   @@index([status, queuedAt])
-  @@index([raceId, createdAt])
+  @@index([raceId, queuedAt])
 }
 
 model MediaAsset {
@@ -346,7 +347,7 @@ model YouTubeUpload {
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  videoExport VideoExport?  @relation(fields: [videoExportId], references: [id], onDelete: SetNull)
+  videoExport VideoExport?   @relation(fields: [videoExportId], references: [id], onDelete: SetNull)
   account     YouTubeAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
 
   @@index([status, createdAt])
@@ -382,14 +383,17 @@ document and can be edited without rewriting rows.
 {
   "version": 1,
   "raceType": "LAST_STANDING",
+  "randomSeed": "8f14e45fceea167a",
   "participants": [
     {
       "countryCode": "JP",
+      "displayName": "Japan",
       "seedIndex": 0,
       "marbleSize": 0.2,
       "marbleMass": 1,
       "colorPrimary": "#ffffff",
-      "startPosition": { "x": 0, "y": 0.4, "z": 0 }
+      "colorSecondary": "#bc002d",
+      "material": "glossy"
     }
   ],
   "physics": {
@@ -405,10 +409,14 @@ document and can be edited without rewriting rows.
     "rounds": 1,
     "maxDurationSec": 600
   },
-  "startFormation": "GRID",
-  "randomSeed": "8f14e45fceea167a"
+  "startFormation": "GRID"
 }
 ```
+
+`PUT /api/races/:raceId/participants` rewrites `version`, `raceType`, `randomSeed` and
+`participants` (including `displayName`, `colorSecondary` and `material`) and preserves other
+top-level keys such as `physics`, `rules` and `startFormation`. Spawn positions are not written
+into this document; `RaceParticipant.startPositionJson` stays empty until race setup.
 
 `Track.configJson` (TrackConfig V1) contains environment key, dimensions, track segments and
 obstacle instances; `Thumbnail.configJson` contains a layer list. Each schema is defined once

@@ -124,10 +124,9 @@ check:flags` (also part of `pnpm test`) fails if a catalog flag is missing, has 
   exact colors/material/size/order and that re-saving is deterministic. The Playwright designer
   spec selects 20 countries through the UI, edits two, reloads and verifies both the DOM and the
   API response.
-- Deliberate deviations from the docs, to review: `svg-country-flags` was chosen over a fixed
-  4:3 `flag-icons` set so native aspects stay correct; glass is approximated with clearcoat
-  rather than transmission (docs/08 only permits transmission after measuring the 100-marble
-  case); atlas slots follow catalog order in the lab and `seedIndex` order in races.
+- Implementation choices recorded in the docs: `svg-country-flags` supplies the native flag
+  aspects, marble presets use clearcoat instead of transmission, and atlas slots follow catalog
+  order in the Flag Lab and `seedIndex` order in races (docs/08 §8.3.1, §8.3.3).
 - Not included yet: race rules/templates, track building, cameras, obstacles beyond the demo
   arena, video capture, thumbnails and YouTube. `ffprobe.exe` is still missing next to
   `ffmpeg.exe`; install it before Phase 7.
@@ -145,12 +144,12 @@ check:flags` (also part of `pnpm test`) fails if a catalog flag is missing, has 
   WebGL renderer, texture limits, software-rendering classification and frame timings.
 - Measured on this machine (see `docs/benchmarks.md`): headless Chromium with ANGLE/D3D11 is
   hardware-verified and renders a non-black frame at 720p; the 10/20/50/100-marble runs hold
-  30 FPS with physics step p95 of 0.7–1.7 ms. Without `--use-angle=d3d11`, headless Chromium
+  30 FPS with physics step p95 of 0.7–2.1 ms (10–50 marbles stay at or below 1.1 ms; 100
+  marbles measure approximately 2.0–2.1 ms). Without `--use-angle=d3d11`, headless Chromium
   falls back to SwiftShader on this machine.
-- Deliberate deviations from the docs, to review: internal packages build as ESM (Node 22 and
-  all consumers support it) rather than the CommonJS mix in `docs/03`; antialiasing uses the
-  browser default MSAA via `antialias: true` for Medium/High rather than the explicit FXAA /
-  measured 2× choice in `docs/08` §8.2.1.
+- Deliberate deviation from the docs, to review: antialiasing uses the browser default MSAA via
+  `antialias: true` for Medium/High rather than the explicit FXAA / measured 2× choice in
+  `docs/08` §8.2.1.
 - Not included yet: race rules, cameras, obstacles beyond the demo arena, video capture,
   thumbnails and YouTube. `ffprobe.exe` is still missing next to `ffmpeg.exe`; install it
   before Phase 7.

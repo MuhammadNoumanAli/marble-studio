@@ -77,8 +77,14 @@ mode (loaders/SSR) would duplicate the API and complicate the render page entry.
 
 Prisma 8 (`8.0.0-rc.43`) is a release candidate and is **not** used. Prisma 7 removed the
 Rust query engine; the `prisma-client` generator requires an explicit `output` and a driver
-adapter. The repo uses `provider = "prisma-client"`, `moduleFormat = "cjs"`, `runtime =
-"nodejs"` because the Nest app is CommonJS (see `04-database-schema.md`).
+adapter. The repo uses `provider = "prisma-client"`, `moduleFormat = "esm"`, `runtime =
+"nodejs"`: NestJS 12 runs as ESM (`"type": "module"`, `module`/`moduleResolution` = `nodenext`)
+and the generated client uses `.js` import specifiers (see `04-database-schema.md`).
+
+All workspace packages except `shared-types` emit ESM (`"type": "module"` with `NodeNext` or
+`ESNext` output). `shared-types` still compiles to CommonJS (`module: Node16`); the ESM API
+imports it through Node's CJS interop and Vite bundles it for the web app. See
+`03-folder-structure.md` §3.1.
 
 **Native-module risk:** `better-sqlite3` needs a Node 22 prebuild. If the prebuild is missing
 and no MSVC build tools exist, fall back to `@prisma/adapter-libsql` + `@libsql/client`
@@ -119,7 +125,8 @@ evaluated in Phase 11 with a full build/test run; it is not adopted now.
 
 | Asset | Source | License / requirement |
 | --- | --- | --- |
-| Country flags | `flag-icons` set or equivalent vector flags | MIT; rasterized to 512×288 PNG textures in `assets/flags` |
+| Country names and regions | `countries-list` 3.4.1 | MIT; drives catalog generation (names, regions, aliases) |
+| Country flags | `svg-country-flags` 1.2.10 | Public-domain SVGs; `sharp` 0.35.6 rasterizes them to 512×288 PNGs in `assets/flags`, preserving the native aspect |
 | Music | YouTube Audio Library or original/commissioned tracks | Per-track license recorded in `MediaAsset.license`; never bundled without rights |
 | Sound effects | Generated procedurally (WebAudio/FFmpeg) or CC0 sources | Recorded per asset |
 | Fonts | Inter, Bebas Neue or similar | SIL Open Font License; license files kept in `assets/fonts` |
@@ -143,7 +150,7 @@ After `pnpm install`, Phase 1 must verify:
 
 1. `node -v`, `pnpm -v`, `ffmpeg -version` (already known, re-check in CI script).
 2. `pnpm exec tsc -v` reports 6.0.3.
-3. Prisma migration runs against SQLite and the generated client imports under CommonJS.
+3. Prisma migration runs against SQLite and the generated ESM client imports from the API build.
 4. `ffmpeg -hide_banner -encoders` lists `h264_qsv` and `libx264`; the worker logs the chosen
    encoder at startup.
 5. Playwright Chromium launches; `chrome://gpu`-equivalent diagnostics are captured in Phase 2.

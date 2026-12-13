@@ -134,14 +134,18 @@ marble-studio/
 Internal packages are TypeScript libraries consumed by Node (API/worker) and the browser (Vite).
 To avoid fragile cross-root compilation in the Nest build:
 
-- Each package compiles with `tsc` to its own `dist/` and exposes `exports`/`types` from there.
-- Node-facing packages (`shared-types`, `simulation-core`, `physics-engine`, `race-engine`,
-  `obstacle-library`, `audio-engine`) emit **CommonJS + `.d.ts`**.
-- Browser-only packages (`three-engine`, `camera-system`, `ui`) emit **ESM + `.d.ts`**.
-- `video-engine` has two entry points: `video-engine/browser` (ESM) and `video-engine/node`
-  (CJS), built by two tsconfig passes.
+- Each package compiles with `tsc` to its own `dist/` and exposes `main`/`types` (and, except
+  `shared-types`, an `exports` map with an `import` condition).
+- The primary strategy is **ESM + `.d.ts`**. `simulation-core`, `physics-engine`,
+  `three-engine` and `ui` carry `"type": "module"` and compile with `NodeNext` (Node-facing) or
+  `ESNext`/`Bundler` (browser-only) resolution.
+- `shared-types` is the one CommonJS output today: its `package.json` has no `"type": "module"`
+  and its tsconfig uses `module: Node16`. The ESM API imports it through Node's CJS interop and
+  Vite bundles it for the web app. Converting it to ESM is a cleanup item, not an API change.
+- When `video-engine` is added it will expose two ESM entry points, `video-engine/browser` and
+  `video-engine/node`, built by two tsconfig passes.
 - `apps/web` and `apps/render-worker` are bundled/run by Vite and `tsx`; `apps/api` uses the
-  Nest CLI (tsc) and imports package `dist` output.
+  Nest CLI (tsc) with NodeNext ESM output and imports package `dist` output.
 - Root scripts build in dependency order with pnpm's topological `pnpm -r build`.
 - Dev mode runs `tsc -w` for packages and Vite/Nest watch for apps. Package changes trigger a
   page reload rather than React Fast Refresh; acceptable for this codebase size.

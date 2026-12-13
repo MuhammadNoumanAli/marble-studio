@@ -23,13 +23,18 @@ Exit criteria
 
 - `pnpm dev` runs web + API; dashboard loads with zeroed counts from the database.
 - Project CRUD works end-to-end and is covered by API integration tests and one Playwright test.
-- `pnpm db:migrate` succeeds from an empty checkout; generated client imports in CommonJS.
+- `pnpm db:migrate` succeeds from an empty checkout; the generated ESM client imports from the
+  API build.
 - Type-check, lint and unit tests pass with real exit codes.
 - Startup commands are documented and verified; no placeholder metrics anywhere.
 
 Not included: Three.js, physics, flags, renders.
 
 ## Phase 2 — Three.js + Rapier integration (~3–4 days)
+
+Status: **completed** — accepted 2026-12-13 after the Phase 2/3 completion audit at commit
+`bac76ae`. Benchmarks, determinism and headless WebGL checks passed; measurements are in
+`docs/benchmarks.md`.
 
 Scope
 
@@ -52,6 +57,10 @@ Exit criteria
 
 ## Phase 3 — Countries, flags and marble customization (~1–2 days)
 
+Status: **completed** — accepted 2026-12-13 after the Phase 2/3 completion audit at commit
+`bac76ae`. The 250-entry catalog, flag textures, atlas and designer persistence passed their
+checks.
+
 Scope
 
 - Country catalog (ISO codes, names, regions) and flag rasterization pipeline (512×288 PNG,
@@ -68,6 +77,8 @@ Exit criteria
 - Participant count validation prevents silent truncation.
 
 ## Phase 4 — Track builder and obstacle library (~4–6 days)
+
+Status: **next pending phase** — not started; work begins only after explicit approval.
 
 Scope
 
