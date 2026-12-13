@@ -5,7 +5,9 @@ monorepo foundation, the SQLite database, a NestJS API with dashboard aggregates
 CRUD, and a React dashboard shell. Phase 2 adds the fixed-step simulation loop, deterministic
 Rapier physics, the Three.js viewport, GPU diagnostics and the first benchmark log. Phase 3 adds
 the 250-country catalog, rasterized flag textures, the flag atlas and marble materials, and the
-Race Designer roster persistence.
+Race Designer roster persistence. Phase 4 adds the track builder: six environments, ten segment
+types, the data-driven obstacle library, shared preview/physics geometry, and validated GLB
+model import.
 
 The architecture package lives in [`docs/`](docs/). Scope comes from
 [`docs/07-roadmap.md`](docs/07-roadmap.md); measured results live in
@@ -83,18 +85,49 @@ while `pnpm dev` is active and never touches the development database.
 ## Layout
 
 ```
-apps/web            React 19 + Vite 7 SPA; /simulation, /flags and /projects/:id/designer
+apps/web            React 19 + Vite 7 SPA; /simulation, /flags, /projects/:id/designer and /track
 apps/api            NestJS 12 (ESM) REST API + Socket.IO gateway + Prisma 7
-packages/shared-types    Zod schemas, enums, canonical JSON/hash, arena, country catalog
+packages/shared-types    Zod schemas, enums, canonical JSON/hash, arena, countries, track geometry and GLB validation
 packages/simulation-core Seeded sfc32 PRNG, fixed 1/60 s clock, snapshots, checksum
-packages/physics-engine  Rapier 0.21 world, demo arena, deterministic marble bodies
-packages/three-engine    WebGL2 renderer, quality presets, instanced marbles, flag atlas, materials
+packages/physics-engine  Rapier 0.21 world, demo arena, deterministic marble bodies and track colliders
+packages/three-engine    WebGL2 renderer, quality presets, instanced marbles, flag atlas, materials, track preview
+packages/obstacle-library  Thirteen data-driven obstacle definitions, colliders, motion and metadata
 packages/ui         Theme tokens and shadcn-style primitives
 assets/flags        Generated 512×288 flag PNGs and LICENSES.txt (public-domain sources)
 scripts             probes, benchmarks, disk check, country/flag generation and validation
-tests/e2e           Playwright dashboard, simulation, flags, designer and WebGL tests
+tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder and WebGL tests
 storage             Runtime data (database, traces, renders, exports); git-ignored
 ```
+
+## Phase 4 status
+
+- `TrackConfigV1` (`version`, `environment`, `segments`, `obstacles`, `models`) is defined once in
+  `shared-types` and validated by the same Zod schema in the browser and the API. Element ids are
+  unique across segments, obstacles and models; the API additionally checks every obstacle key
+  against the registry and returns a 400 with a `path` per offending instance.
+- Six environments and ten segment types (straight, curve, spiral, funnel, slope, loop, bridge,
+  start gate, finish line, elimination zone) are built by one pure `buildTrackSegment` function.
+  The Rapier colliders and the Three.js preview consume the same geometry, so preview and
+  physics cannot drift apart.
+- `obstacle-library` ships 13 definitions with colliders, difficulty, inspector fields and
+  kinematic motion. Physics and preview only read the registry: the tests add a custom
+  definition without touching the simulation loop.
+- Kinematic obstacle transforms are evaluated from simulation time (`elapsedSeconds`), never
+  wall-clock time, and a Vitest assertion pins the hammer rotation to the expected quaternion at
+  600 ticks.
+- `/projects/:projectId/track` is the builder: environment and palette pickers, snapping, a
+  position/yaw/parameter inspector, scene list, orbit/zoom/click-to-select preview, live motion,
+  draw-call/triangle/FPS diagnostics and save/reload with a canonical `configHash`.
+- GLB import uses one shared validator (magic, version, JSON/BIN chunks, `asset.version`,
+  accessor bounds, triangle modes, 250k triangle cap, 120 m extent cap). Valid models upload as
+  base64 JSON to `storage/media/<projectId>/` and are stored as `MediaAsset` rows with triangle
+  metadata; invalid files never reach the disk. `GET /api/media/:id` streams the stored file.
+- Coverage: 11 GLB validator tests, 5 track-physics tests (8 segments + 5 obstacles, determinism,
+  simulation-time motion, unknown keys, custom registry definition), API integration tests for
+  valid/unknown configs and GLB upload/download, and a Playwright builder spec that edits,
+  rejects an invalid GLB, saves, reloads and verifies the database document.
+- Not included yet: race rules/templates, cameras, obstacle presets beyond the library, video
+  capture, thumbnails and YouTube.
 
 ## Phase 3 status
 
@@ -127,9 +160,8 @@ check:flags` (also part of `pnpm test`) fails if a catalog flag is missing, has 
 - Implementation choices recorded in the docs: `svg-country-flags` supplies the native flag
   aspects, marble presets use clearcoat instead of transmission, and atlas slots follow catalog
   order in the Flag Lab and `seedIndex` order in races (docs/08 §8.3.1, §8.3.3).
-- Not included yet: race rules/templates, track building, cameras, obstacles beyond the demo
-  arena, video capture, thumbnails and YouTube. `ffprobe.exe` is still missing next to
-  `ffmpeg.exe`; install it before Phase 7.
+- Not included yet: race rules/templates, cameras, video capture, thumbnails and YouTube.
+  `ffprobe.exe` is still missing next to `ffmpeg.exe`; install it before Phase 7.
 
 ## Phase 2 status
 
@@ -150,9 +182,8 @@ check:flags` (also part of `pnpm test`) fails if a catalog flag is missing, has 
 - Deliberate deviation from the docs, to review: antialiasing uses the browser default MSAA via
   `antialias: true` for Medium/High rather than the explicit FXAA / measured 2× choice in
   `docs/08` §8.2.1.
-- Not included yet: race rules, cameras, obstacles beyond the demo arena, video capture,
-  thumbnails and YouTube. `ffprobe.exe` is still missing next to `ffmpeg.exe`; install it
-  before Phase 7.
+- Not included yet: race rules, cameras, video capture, thumbnails and YouTube.
+  `ffprobe.exe` is still missing next to `ffmpeg.exe`; install it before Phase 7.
 
 See [`docs/06-installation.md`](docs/06-installation.md) for the full installation and
 troubleshooting notes.

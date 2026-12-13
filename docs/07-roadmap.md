@@ -78,7 +78,9 @@ Exit criteria
 
 ## Phase 4 — Track builder and obstacle library (~4–6 days)
 
-Status: **next pending phase** — not started; work begins only after explicit approval.
+Status: **implemented** — pending acceptance review. Environments, ten segments, the 13-obstacle
+registry, shared collider/preview geometry, `TrackConfigV1` persistence and GLB validation are in
+place; the Phase 4 exit criteria are covered by Vitest, API integration and Playwright tests.
 
 Scope
 
