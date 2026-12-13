@@ -9,11 +9,11 @@
     "node": ">=22.12.0 <25"
   },
   "scripts": {
-    "dev": "pnpm build:packages && pnpm --parallel --stream -r --filter @marble-studio/shared-types --filter @marble-studio/simulation-core --filter @marble-studio/physics-engine --filter @marble-studio/three-engine --filter @marble-studio/ui --filter @marble-studio/api --filter @marble-studio/web dev",
+    "dev": "pnpm build:packages && pnpm --parallel --stream -r --filter @marble-studio/shared-types --filter @marble-studio/obstacle-library --filter @marble-studio/simulation-core --filter @marble-studio/physics-engine --filter @marble-studio/three-engine --filter @marble-studio/ui --filter @marble-studio/api --filter @marble-studio/web dev",
     "dev:api": "pnpm --filter @marble-studio/api dev",
     "dev:web": "pnpm --filter @marble-studio/web dev",
     "build": "pnpm -r build",
-    "build:packages": "pnpm --filter @marble-studio/shared-types --filter @marble-studio/simulation-core --filter @marble-studio/physics-engine --filter @marble-studio/three-engine --filter @marble-studio/ui build",
+    "build:packages": "pnpm --filter @marble-studio/shared-types --filter @marble-studio/obstacle-library --filter @marble-studio/simulation-core --filter @marble-studio/physics-engine --filter @marble-studio/three-engine --filter @marble-studio/ui build",
     "typecheck": "pnpm -r typecheck",
     "lint": "eslint .",
     "format:check": "prettier --check .",

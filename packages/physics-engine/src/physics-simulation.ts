@@ -1,10 +1,26 @@
 import RAPIER from "@dimforge/rapier3d-compat";
 import {
   DEMO_ARENA,
-  spawnGrid,
+  MARBLE_RADIUS_M,
+  add,
+  buildTrackSegment,
+  getTrackEnvironment,
+  multiplyQuat,
+  spawnGridFor,
   type ArenaDescriptor,
   type ArenaBox,
+  type Quat,
+  type TrackConfigV1,
+  type Vec3,
 } from "@marble-studio/shared-types";
+import {
+  OBSTACLE_REGISTRY,
+  buildObstaclePlan,
+  obstacleMotion,
+  type ObstacleCollider,
+  type ObstaclePlan,
+  type ObstacleRegistry,
+} from "@marble-studio/obstacle-library";
 import {
   SeededRandom,
   SNAPSHOT_STRIDE,
@@ -18,6 +34,92 @@ export interface PhysicsSimulationOptions {
   arena?: ArenaDescriptor;
   /** Physics gravity in m/s². Fixed for a run; never changed to speed up output. */
   gravity?: number;
+  /** When present, the world is built from the track instead of the demo arena. */
+  track?: TrackConfigV1;
+  /** Test hook: extra obstacle definitions are consumed without loop changes. */
+  obstacleRegistry?: ObstacleRegistry;
+}
+
+export interface ObstacleTransform {
+  id: string;
+  key: string;
+  position: Vec3;
+  rotation: Quat;
+}
+
+interface ObstacleEntry {
+  plan: ObstaclePlan;
+  body: RAPIER.RigidBody;
+}
+
+type ColliderSpec =
+  | {
+      shape: "cuboid";
+      halfExtents: Vec3;
+      position: Vec3;
+      rotation?: Quat;
+      restitution?: number;
+      friction?: number;
+      sensor?: boolean;
+    }
+  | {
+      shape: "cylinder";
+      radius: number;
+      halfHeight: number;
+      position: Vec3;
+      rotation?: Quat;
+      restitution?: number;
+      friction?: number;
+      sensor?: boolean;
+    }
+  | {
+      shape: "ball";
+      radius: number;
+      position: Vec3;
+      rotation?: Quat;
+      restitution?: number;
+      friction?: number;
+      sensor?: boolean;
+    }
+  | {
+      shape: "trimesh";
+      vertices: number[];
+      indices: number[];
+      position: Vec3;
+      rotation?: Quat;
+      restitution?: number;
+      friction?: number;
+      sensor?: boolean;
+    };
+
+function positionObstacleCollider(collider: ObstacleCollider): ColliderSpec {
+  const common = {
+    position: collider.offset,
+    ...(collider.rotation ? { rotation: collider.rotation } : {}),
+    ...(collider.restitution !== undefined ? { restitution: collider.restitution } : {}),
+    ...(collider.friction !== undefined ? { friction: collider.friction } : {}),
+    ...(collider.sensor !== undefined ? { sensor: collider.sensor } : {}),
+  };
+  switch (collider.shape) {
+    case "cuboid":
+      return { shape: "cuboid", halfExtents: collider.halfExtents, ...common };
+    case "cylinder":
+      return {
+        shape: "cylinder",
+        radius: collider.radius,
+        halfHeight: collider.halfHeight,
+        ...common,
+      };
+    case "ball":
+      return { shape: "ball", radius: collider.radius, ...common };
+    case "trimesh":
+      return {
+        shape: "trimesh",
+        vertices: collider.vertices,
+        indices: collider.indices,
+        ...common,
+      };
+  }
 }
 
 const DEFAULT_GRAVITY = -9.81;
@@ -46,29 +148,55 @@ export function initializeRapier(): Promise<void> {
   return rapierReady;
 }
 
+function arenaFromTrack(track: TrackConfigV1): ArenaDescriptor {
+  const environment = getTrackEnvironment(track.environment);
+  return {
+    id: `track-${environment.key}`,
+    marbleRadius: MARBLE_RADIUS_M,
+    floor: environment.floor,
+    walls: environment.walls,
+    boxes: [],
+    cylinders: [],
+    spawn: environment.spawn,
+    bounds: environment.bounds,
+  };
+}
+
+function rotationOf(body: RAPIER.RigidBody): Quat {
+  const rotation = body.rotation();
+  return { x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w };
+}
+
 /**
  * Rapier world with deterministic construction order. Bodies are created in
  * seedIndex order; all randomness comes from the run seed, so the same seed and
- * tick count produce identical transforms.
+ * tick count produce identical transforms. Obstacles move from simulation time,
+ * never wall-clock time, so pausing or a slow frame cannot change a race.
  */
 export class PhysicsSimulation implements SimulationStepper {
   readonly marbleCount: number;
   readonly arena: ArenaDescriptor;
   readonly seed: bigint;
   readonly gravity: number;
+  readonly track: TrackConfigV1 | null;
 
   private readonly seedInput: SeedInput;
+  private readonly obstacleRegistry: ObstacleRegistry;
   private world!: RAPIER.World;
   private marbles: RAPIER.RigidBody[] = [];
+  private obstacles: ObstacleEntry[] = [];
+  private elapsedSeconds = 0;
   private lastStepDurationMs = 0;
 
   private constructor(options: PhysicsSimulationOptions) {
     validateCount(options.marbleCount);
     this.marbleCount = options.marbleCount;
-    this.arena = options.arena ?? DEMO_ARENA;
+    this.track = options.track ?? null;
+    this.arena = options.track ? arenaFromTrack(options.track) : (options.arena ?? DEMO_ARENA);
     this.gravity = options.gravity ?? DEFAULT_GRAVITY;
     this.seedInput = options.seed;
     this.seed = new SeededRandom(options.seed).seed;
+    this.obstacleRegistry = options.obstacleRegistry ?? OBSTACLE_REGISTRY;
     this.initializeWorld();
   }
 
@@ -85,13 +213,24 @@ export class PhysicsSimulation implements SimulationStepper {
     return this.world.bodies.len();
   }
 
+  get simulationSeconds(): number {
+    return this.elapsedSeconds;
+  }
+
+  get obstacleCount(): number {
+    return this.obstacles.length;
+  }
+
   reset(): void {
     this.world.free();
+    this.elapsedSeconds = 0;
     this.initializeWorld();
   }
 
   step(dtSeconds: number): void {
     const start = performance.now();
+    this.elapsedSeconds += dtSeconds;
+    this.updateObstacles();
     this.world.timestep = dtSeconds;
     this.world.step();
     this.lastStepDurationMs = performance.now() - start;
@@ -116,16 +255,40 @@ export class PhysicsSimulation implements SimulationStepper {
     }
   }
 
+  obstacleTransforms(): ObstacleTransform[] {
+    return this.obstacles.map((entry) => ({
+      id: entry.plan.instance.id,
+      key: entry.plan.instance.key,
+      position: {
+        x: entry.body.translation().x,
+        y: entry.body.translation().y,
+        z: entry.body.translation().z,
+      },
+      rotation: rotationOf(entry.body),
+    }));
+  }
+
   dispose(): void {
     this.world.free();
     this.marbles = [];
+    this.obstacles = [];
   }
 
   private initializeWorld(): void {
     this.world = new RAPIER.World({ x: 0, y: this.gravity, z: 0 });
     this.world.timestep = 1 / 60;
     this.marbles = [];
+    this.obstacles = [];
 
+    if (this.track) {
+      this.buildTrack();
+    } else {
+      this.buildDemoArena();
+    }
+    this.spawnMarbles();
+  }
+
+  private buildDemoArena(): void {
     const staticBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
     this.addBoxCollider(staticBody, this.arena.floor);
     for (const wall of this.arena.walls) {
@@ -141,9 +304,90 @@ export class PhysicsSimulation implements SimulationStepper {
         .setFriction(ARENA_FRICTION);
       this.world.createCollider(collider, staticBody);
     }
+  }
 
+  private buildTrack(): void {
+    const track = this.track!;
+    const staticBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
+    this.addBoxCollider(staticBody, this.arena.floor);
+    for (const wall of this.arena.walls) {
+      this.addBoxCollider(staticBody, wall);
+    }
+
+    for (const segment of track.segments) {
+      const build = buildTrackSegment(segment);
+      const body = this.world.createRigidBody(
+        RAPIER.RigidBodyDesc.fixed()
+          .setTranslation(build.position.x, build.position.y, build.position.z)
+          .setRotation(build.rotation),
+      );
+      for (const collider of build.colliders) {
+        const desc = this.colliderDesc(collider, ARENA_FRICTION, ARENA_RESTITUTION);
+        this.world.createCollider(desc, body);
+      }
+    }
+
+    for (const instance of track.obstacles) {
+      const plan = buildObstaclePlan(instance, this.obstacleRegistry);
+      const bodyDesc = plan.definition.kinematic
+        ? RAPIER.RigidBodyDesc.kinematicPositionBased()
+        : RAPIER.RigidBodyDesc.fixed();
+      const body = this.world.createRigidBody(
+        bodyDesc
+          .setTranslation(instance.position.x, instance.position.y, instance.position.z)
+          .setRotation(plan.baseRotation),
+      );
+      for (const part of plan.parts) {
+        const desc = this.colliderDesc(positionObstacleCollider(part.collider), 0.5, 0.35);
+        this.world.createCollider(desc, body);
+      }
+      this.obstacles.push({ plan, body });
+    }
+
+    for (const model of track.models) {
+      const scale = model.scale;
+      const center = {
+        x: ((model.bounds.min.x + model.bounds.max.x) / 2) * scale + model.position.x,
+        y: ((model.bounds.min.y + model.bounds.max.y) / 2) * scale + model.position.y,
+        z: ((model.bounds.min.z + model.bounds.max.z) / 2) * scale + model.position.z,
+      };
+      const halfExtents = {
+        x: Math.max(0.05, ((model.bounds.max.x - model.bounds.min.x) / 2) * scale),
+        y: Math.max(0.05, ((model.bounds.max.y - model.bounds.min.y) / 2) * scale),
+        z: Math.max(0.05, ((model.bounds.max.z - model.bounds.min.z) / 2) * scale),
+      };
+      const halfYaw = (model.rotationYawDegrees * Math.PI) / 360;
+      const body = this.world.createRigidBody(
+        RAPIER.RigidBodyDesc.fixed()
+          .setTranslation(center.x, center.y, center.z)
+          .setRotation({ x: 0, y: Math.sin(halfYaw), z: 0, w: Math.cos(halfYaw) }),
+      );
+      this.world.createCollider(
+        RAPIER.ColliderDesc.cuboid(halfExtents.x, halfExtents.y, halfExtents.z)
+          .setRestitution(ARENA_RESTITUTION)
+          .setFriction(ARENA_FRICTION),
+        body,
+      );
+    }
+  }
+
+  private updateObstacles(): void {
+    for (const entry of this.obstacles) {
+      if (!entry.plan.definition.kinematic) {
+        continue;
+      }
+      const motion = obstacleMotion(entry.plan, this.elapsedSeconds);
+      const base = entry.plan.instance.position;
+      const position = add(base, motion.offset);
+      const rotation = multiplyQuat(entry.plan.baseRotation, motion.rotation);
+      entry.body.setNextKinematicTranslation(position);
+      entry.body.setNextKinematicRotation(rotation);
+    }
+  }
+
+  private spawnMarbles(): void {
     const random = new SeededRandom(this.seedInput);
-    const points = spawnGrid(this.marbleCount);
+    const points = spawnGridFor(this.arena.spawn, this.marbleCount);
     const { height, jitter } = this.arena.spawn;
 
     for (let index = 0; index < this.marbleCount; index += 1) {
@@ -167,6 +411,45 @@ export class PhysicsSimulation implements SimulationStepper {
       this.world.createCollider(collider, body);
       this.marbles.push(body);
     }
+  }
+
+  private colliderDesc(
+    collider: ColliderSpec,
+    defaultFriction: number,
+    defaultRestitution: number,
+  ): RAPIER.ColliderDesc {
+    let desc: RAPIER.ColliderDesc;
+    switch (collider.shape) {
+      case "cuboid":
+        desc = RAPIER.ColliderDesc.cuboid(
+          collider.halfExtents.x,
+          collider.halfExtents.y,
+          collider.halfExtents.z,
+        );
+        break;
+      case "cylinder":
+        desc = RAPIER.ColliderDesc.cylinder(collider.halfHeight, collider.radius);
+        break;
+      case "ball":
+        desc = RAPIER.ColliderDesc.ball(collider.radius);
+        break;
+      case "trimesh":
+        desc = RAPIER.ColliderDesc.trimesh(
+          new Float32Array(collider.vertices),
+          new Uint32Array(collider.indices),
+        );
+        break;
+    }
+    desc.setTranslation(collider.position.x, collider.position.y, collider.position.z);
+    if (collider.rotation) {
+      desc.setRotation(collider.rotation);
+    }
+    desc.setFriction(collider.friction ?? defaultFriction);
+    desc.setRestitution(collider.restitution ?? defaultRestitution);
+    if (collider.sensor === true) {
+      desc.setSensor(true);
+    }
+    return desc;
   }
 
   private addBoxCollider(body: RAPIER.RigidBody, box: ArenaBox): void {

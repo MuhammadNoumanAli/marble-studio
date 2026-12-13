@@ -78,8 +78,8 @@ export const DEMO_ARENA: ArenaDescriptor = {
   bounds: { width: 30, depth: 30 },
 };
 
-/** Deterministic spawn grid for `count` marbles, centered on the arena origin. */
-export function spawnGrid(count: number): Array<{ x: number; z: number }> {
+/** Deterministic spawn grid for `count` marbles around the spawn origin. */
+export function spawnGridFor(spawn: ArenaSpawn, count: number): Array<{ x: number; z: number }> {
   const columns = Math.max(1, Math.ceil(Math.sqrt(count)));
   const rows = Math.ceil(count / columns);
   const points: Array<{ x: number; z: number }> = [];
@@ -87,9 +87,14 @@ export function spawnGrid(count: number): Array<{ x: number; z: number }> {
     const row = Math.floor(index / columns);
     const column = index % columns;
     points.push({
-      x: (column - (columns - 1) / 2) * DEMO_ARENA.spawn.spacing,
-      z: (row - (rows - 1) / 2) * DEMO_ARENA.spawn.spacing,
+      x: (column - (columns - 1) / 2) * spawn.spacing,
+      z: (row - (rows - 1) / 2) * spawn.spacing,
     });
   }
   return points;
+}
+
+/** Deterministic spawn grid for `count` marbles, centered on the arena origin. */
+export function spawnGrid(count: number): Array<{ x: number; z: number }> {
+  return spawnGridFor(DEMO_ARENA.spawn, count);
 }

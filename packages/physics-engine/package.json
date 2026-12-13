@@ -23,10 +23,12 @@
   "dependencies": {
     "@dimforge/rapier3d-compat": "0.21.0",
     "@marble-studio/shared-types": "workspace:*",
-    "@marble-studio/simulation-core": "workspace:*"
+    "@marble-studio/simulation-core": "workspace:*",
+    "@marble-studio/obstacle-library": "workspace:*"
   },
   "devDependencies": {
     "typescript": "6.0.3",
-    "vitest": "5.1.2"
+    "vitest": "5.1.2",
+    "zod": "4.6.7"
   }
 }

@@ -21,7 +21,8 @@
     "react-router-dom": "7.18.7",
     "socket.io-client": "4.8.4",
     "three": "0.187.0",
-    "zustand": "5.1.0"
+    "zustand": "5.1.0",
+    "@marble-studio/obstacle-library": "workspace:*"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",

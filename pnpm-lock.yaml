@@ -227,6 +227,9 @@ importers:
 
   apps/api:
     dependencies:
+      '@marble-studio/obstacle-library':
+        specifier: workspace:*
+        version: link:../../packages/obstacle-library
       '@marble-studio/shared-types':
         specifier: workspace:*
         version: link:../../packages/shared-types
@@ -306,6 +309,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@marble-studio/obstacle-library':
+        specifier: workspace:*
+        version: link:../../packages/obstacle-library
       '@marble-studio/physics-engine':
         specifier: workspace:*
         version: link:../../packages/physics-engine
@@ -371,11 +377,30 @@ importers:
         specifier: 7.3.8
         version: 7.3.8(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
 
+  packages/obstacle-library:
+    dependencies:
+      '@marble-studio/shared-types':
+        specifier: workspace:*
+        version: link:../shared-types
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@types/node@22.20.8)(vite@7.3.8(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15))
+
   packages/physics-engine:
     dependencies:
       '@dimforge/rapier3d-compat':
         specifier: 0.21.0
         version: 0.21.0
+      '@marble-studio/obstacle-library':
+        specifier: workspace:*
+        version: link:../obstacle-library
       '@marble-studio/shared-types':
         specifier: workspace:*
         version: link:../shared-types
@@ -389,6 +414,9 @@ importers:
       vitest:
         specifier: 5.1.2
         version: 5.1.2(@types/node@22.20.8)(vite@7.3.8(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15))
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
 
   packages/shared-types:
     dependencies:
@@ -418,6 +446,9 @@ importers:
 
   packages/three-engine:
     dependencies:
+      '@marble-studio/obstacle-library':
+        specifier: workspace:*
+        version: link:../obstacle-library
       '@marble-studio/shared-types':
         specifier: workspace:*
         version: link:../shared-types

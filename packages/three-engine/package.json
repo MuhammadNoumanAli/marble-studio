@@ -22,7 +22,8 @@
   },
   "dependencies": {
     "@marble-studio/shared-types": "workspace:*",
-    "three": "0.187.0"
+    "three": "0.187.0",
+    "@marble-studio/obstacle-library": "workspace:*"
   },
   "devDependencies": {
     "@types/three": "0.187.0",
