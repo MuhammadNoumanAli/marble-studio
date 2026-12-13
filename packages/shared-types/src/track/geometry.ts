@@ -131,12 +131,7 @@ function solidFromSections(sections: Section[], closed = false): GeometryData {
   return { positions, indices };
 }
 
-function box(
-  center: Vec3,
-  size: Vec3,
-  color: TrackColorRole = "surface",
-  id = "box",
-): SegmentMesh {
+function box(center: Vec3, size: Vec3, color: TrackColorRole = "surface", id = "box"): SegmentMesh {
   const hx = size.x / 2;
   const hy = size.y / 2;
   const hz = size.z / 2;
@@ -155,12 +150,42 @@ function box(
     positions.push(corner.x, corner.y, corner.z);
   }
   const indices = [
-    0, 2, 1, 0, 3, 2, // back
-    4, 5, 6, 4, 6, 7, // front
-    0, 4, 7, 0, 7, 3, // left
-    1, 2, 6, 1, 6, 5, // right
-    0, 1, 5, 0, 5, 4, // bottom
-    3, 7, 6, 3, 6, 2, // top
+    0,
+    2,
+    1,
+    0,
+    3,
+    2, // back
+    4,
+    5,
+    6,
+    4,
+    6,
+    7, // front
+    0,
+    4,
+    7,
+    0,
+    7,
+    3, // left
+    1,
+    2,
+    6,
+    1,
+    6,
+    5, // right
+    0,
+    1,
+    5,
+    0,
+    5,
+    4, // bottom
+    3,
+    7,
+    6,
+    3,
+    6,
+    2, // top
   ];
   return { id, geometry: { positions, indices }, colorRole: color };
 }
@@ -246,10 +271,10 @@ function spiralSections(
     const point = vec(radius * Math.cos(theta), height * t, radius * Math.sin(theta));
     const tangent = normalize(
       vec(
-        (radiusEnd - radiusStart) * Math.cos(theta) / Math.max(0.01, turns * Math.PI * 2) -
+        ((radiusEnd - radiusStart) * Math.cos(theta)) / Math.max(0.01, turns * Math.PI * 2) -
           radius * Math.sin(theta),
         height / Math.max(0.01, turns * Math.PI * 2),
-        (radiusEnd - radiusStart) * Math.sin(theta) / Math.max(0.01, turns * Math.PI * 2) +
+        ((radiusEnd - radiusStart) * Math.sin(theta)) / Math.max(0.01, turns * Math.PI * 2) +
           radius * Math.cos(theta),
       ),
     );
@@ -263,11 +288,7 @@ function spiralSections(
   return sections;
 }
 
-function loopSections(
-  radius: number,
-  width: number,
-  thickness: number,
-): Section[] {
+function loopSections(radius: number, width: number, thickness: number): Section[] {
   const steps = 72;
   const sections: Section[] = [];
   for (let index = 0; index < steps; index += 1) {
@@ -307,10 +328,18 @@ export function buildFunnelGeometry(
     const cos = Math.cos(angle);
     const sin = Math.sin(angle);
     positions.push(
-      topRadius * cos, height, topRadius * sin,
-      bottomRadius * cos, 0, bottomRadius * sin,
-      innerTop * cos, height, innerTop * sin,
-      innerBottom * cos, 0, innerBottom * sin,
+      topRadius * cos,
+      height,
+      topRadius * sin,
+      bottomRadius * cos,
+      0,
+      bottomRadius * sin,
+      innerTop * cos,
+      height,
+      innerTop * sin,
+      innerBottom * cos,
+      0,
+      innerBottom * sin,
     );
   }
   for (let index = 0; index < segments; index += 1) {
@@ -328,7 +357,12 @@ export function buildFunnelGeometry(
     addQuad(indices, outerTop, nextOuterTop, nextInnerTop, innerTop);
     addQuad(indices, outerBottom, innerBottom, nextInnerBottom, nextOuterBottom);
   }
-  return { geometry: { positions, indices }, radiusTop: topRadius, radiusBottom: bottomRadius, height };
+  return {
+    geometry: { positions, indices },
+    radiusTop: topRadius,
+    radiusBottom: bottomRadius,
+    height,
+  };
 }
 
 function mesh(
@@ -548,7 +582,12 @@ function buildStartGate(segment: Extract<TrackSegment, { type: "start-gate" }>):
     });
   }
   meshes.push(
-    box(vec(0, height + postSize / 2, 0), vec(width + postSize, postSize, depth), "hazard", `${segment.id}-beam`),
+    box(
+      vec(0, height + postSize / 2, 0),
+      vec(width + postSize, postSize, depth),
+      "hazard",
+      `${segment.id}-beam`,
+    ),
   );
   colliders.push({
     shape: "cuboid",

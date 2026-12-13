@@ -25,14 +25,7 @@ const IDENTITY: Quat = { x: 0, y: 0, z: 0, w: 1 };
 
 const value = (min: number, max: number) => z.number().finite().min(min).max(max);
 
-function field(
-  key: string,
-  label: string,
-  min: number,
-  max: number,
-  step: number,
-  unit?: string,
-) {
+function field(key: string, label: string, min: number, max: number, step: number, unit?: string) {
   return { key, label, min, max, step, ...(unit ? { unit } : {}) };
 }
 
@@ -54,7 +47,11 @@ function spinX(timeSeconds: number, radiansPerSecond: number): ObstacleMotionSta
   };
 }
 
-function swayZ(timeSeconds: number, radiansPerSecond: number, amplitudeRadians: number): ObstacleMotionState {
+function swayZ(
+  timeSeconds: number,
+  radiansPerSecond: number,
+  amplitudeRadians: number,
+): ObstacleMotionState {
   const angle = Math.sin(radiansPerSecond * timeSeconds) * amplitudeRadians;
   return {
     offset: { ...ZERO },
@@ -267,7 +264,12 @@ export const OBSTACLE_DEFINITIONS: readonly ObstacleDefinition[] = [
       const armLength = params.armLength ?? 2.5;
       const headSize = params.headSize ?? 0.8;
       return [
-        boxPart("arm", { x: armLength, y: 0.18, z: 0.18 }, { x: armLength / 2, y: 0, z: 0 }, "accent"),
+        boxPart(
+          "arm",
+          { x: armLength, y: 0.18, z: 0.18 },
+          { x: armLength / 2, y: 0, z: 0 },
+          "accent",
+        ),
         boxPart(
           "head",
           { x: headSize, y: headSize, z: headSize },
@@ -325,7 +327,9 @@ export const OBSTACLE_DEFINITIONS: readonly ObstacleDefinition[] = [
     parts: (params) => {
       const length = params.length ?? 4;
       const height = params.height ?? 0.5;
-      return [boxPart("bar", { x: length, y: height, z: 0.4 }, { x: length / 2, y: 0, z: 0 }, "accent")];
+      return [
+        boxPart("bar", { x: length, y: height, z: 0.4 }, { x: length / 2, y: 0, z: 0 }, "accent"),
+      ];
     },
     motion: (time, params) => spinYaw(time, params.speed ?? 1.5),
   },
@@ -348,13 +352,7 @@ export const OBSTACLE_DEFINITIONS: readonly ObstacleDefinition[] = [
     parts: (params) => {
       const height = params.height ?? 4;
       return [
-        cylinderPart(
-          "drum",
-          params.radius ?? 1.2,
-          height,
-          { x: 0, y: height / 2, z: 0 },
-          "accent",
-        ),
+        cylinderPart("drum", params.radius ?? 1.2, height, { x: 0, y: height / 2, z: 0 }, "accent"),
       ];
     },
     motion: (time, params) => spinYaw(time, params.speed ?? 1),

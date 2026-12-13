@@ -36,10 +36,7 @@ const HALF = 14;
 const WALL_HEIGHT = 2.6;
 const WALL_THICKNESS = 0.6;
 
-function boundedArena(wallColor: string): Pick<
-  TrackEnvironment,
-  "floor" | "walls" | "spawn" | "bounds"
-> {
+function boundedArena(): Pick<TrackEnvironment, "floor" | "walls" | "spawn" | "bounds"> {
   const half = HALF + WALL_THICKNESS / 2;
   return {
     floor: {
@@ -72,7 +69,7 @@ function boundedArena(wallColor: string): Pick<
 function environment(
   base: Omit<TrackEnvironment, "floor" | "walls" | "spawn" | "bounds">,
 ): TrackEnvironment {
-  return { ...base, ...boundedArena(base.wallColor) };
+  return { ...base, ...boundedArena() };
 }
 
 export const TRACK_ENVIRONMENTS: readonly TrackEnvironment[] = [

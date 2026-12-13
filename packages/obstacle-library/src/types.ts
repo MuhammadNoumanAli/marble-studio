@@ -28,7 +28,12 @@ interface PartTransform {
 
 export type ObstacleVisual =
   | ({ shape: "box"; size: Vec3; colorRole: ObstacleColorRole } & PartTransform)
-  | ({ shape: "cylinder"; radius: number; height: number; colorRole: ObstacleColorRole } & PartTransform)
+  | ({
+      shape: "cylinder";
+      radius: number;
+      height: number;
+      colorRole: ObstacleColorRole;
+    } & PartTransform)
   | ({ shape: "torus"; radius: number; tube: number; colorRole: ObstacleColorRole } & PartTransform)
   | ({ shape: "mesh"; geometry: GeometryData; colorRole: ObstacleColorRole } & PartTransform);
 
