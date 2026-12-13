@@ -4,6 +4,7 @@ import { validateEnv } from "./config/env.js";
 import { PrismaModule } from "./prisma/prisma.module.js";
 import { DashboardModule } from "./modules/dashboard/dashboard.module.js";
 import { HealthModule } from "./modules/health/health.module.js";
+import { MediaModule } from "./modules/media/media.module.js";
 import { ObstaclesModule } from "./modules/obstacles/obstacles.module.js";
 import { ProjectsModule } from "./modules/projects/projects.module.js";
 import { RacesModule } from "./modules/races/races.module.js";
@@ -25,6 +26,7 @@ import { TracksModule } from "./modules/tracks/tracks.module.js";
     ProjectsModule,
     RacesModule,
     TracksModule,
+    MediaModule,
     ObstaclesModule,
     SettingsModule,
     RealtimeModule,

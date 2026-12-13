@@ -2,11 +2,18 @@ import "reflect-metadata";
 import { Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { NestFactory } from "@nestjs/core";
+import type { NestExpressApplication } from "@nestjs/platform-express";
 import { AppModule } from "./app.module.js";
 import { AllExceptionsFilter } from "./common/filters/all-exceptions.filter.js";
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule);
+  // GLB models travel as base64 JSON, so the default 100 kB body limit is far
+  // too small. The upload schema still caps the payload at 30 MB of model data.
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    bodyParser: false,
+  });
+  app.useBodyParser("json", { limit: "40mb" });
+  app.useBodyParser("urlencoded", { limit: "2mb", extended: true });
 
   const config = app.get(ConfigService);
   const host = config.getOrThrow<string>("API_HOST");

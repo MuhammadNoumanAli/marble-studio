@@ -1,15 +1,39 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import {
   canonicalHash,
   canonicalize,
+  createEmptyTrackConfig,
+  type TrackConfigV1,
   type TrackCreate,
   type TrackUpdate,
 } from "@marble-studio/shared-types";
+import { validateTrackObstacles } from "@marble-studio/obstacle-library";
 import { PrismaService } from "../../prisma/prisma.service.js";
 
 @Injectable()
 export class TracksService {
   constructor(private readonly prisma: PrismaService) {}
+
+  /**
+   * Zod already checked ids, parameter ranges and duplicates. This second pass
+   * checks obstacle keys against the registry and reports every offending
+   * instance, so a saved track is always simulatable.
+   */
+  private validateConfig(config: TrackConfigV1): void {
+    const validation = validateTrackObstacles(config);
+    if (!validation.valid) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: "Bad Request",
+        message: "Track has invalid obstacles",
+        errors: validation.errors.map((entry) => ({
+          path: entry.path,
+          code: "obstacle",
+          message: entry.message,
+        })),
+      });
+    }
+  }
 
   private async ensureProject(projectId: string): Promise<void> {
     const project = await this.prisma.project.findUnique({
@@ -54,7 +78,8 @@ export class TracksService {
   async create(projectId: string, input: TrackCreate) {
     await this.ensureProject(projectId);
 
-    const config = input.config ?? { version: 1, segments: [], obstacles: [] };
+    const config = input.config ?? createEmptyTrackConfig();
+    this.validateConfig(config);
 
     return this.prisma.track.create({
       data: {
@@ -85,6 +110,7 @@ export class TracksService {
       data.description = input.description;
     }
     if (input.config !== undefined) {
+      this.validateConfig(input.config);
       data.configJson = canonicalize(input.config);
       data.configHash = await canonicalHash(input.config);
     }

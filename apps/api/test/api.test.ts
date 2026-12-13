@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { COUNTRIES } from "@marble-studio/shared-types";
+import { COUNTRIES, TRACK_SEGMENT_TYPES, createTrackSegment } from "@marble-studio/shared-types";
+import { createObstacleInstance, obstacleKeys } from "@marble-studio/obstacle-library";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BUILT_IN_OBSTACLES } from "../prisma/seed-data.js";
@@ -91,6 +92,52 @@ afterAll(async () => {
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+function buildGlb(json: unknown, magic = 0x46546c67): Buffer {
+  const encoder = new TextEncoder();
+  const jsonBytes = encoder.encode(JSON.stringify(json));
+  const jsonPad = (4 - (jsonBytes.length % 4)) % 4;
+  const jsonLength = jsonBytes.length + jsonPad;
+  const binLength = 56;
+  const total = 12 + 8 + jsonLength + 8 + binLength;
+  const bytes = new Uint8Array(total);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, magic, true);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, total, true);
+  view.setUint32(12, jsonLength, true);
+  view.setUint32(16, 0x4e4f534a, true);
+  bytes.set(jsonBytes, 20);
+  for (let index = 0; index < jsonPad; index += 1) {
+    bytes[20 + jsonBytes.length + index] = 0x20;
+  }
+  const binStart = 20 + jsonLength;
+  view.setUint32(binStart, binLength, true);
+  view.setUint32(binStart + 4, 0x004e4942, true);
+  return Buffer.from(bytes);
+}
+
+function validGlbJson(): Record<string, unknown> {
+  return {
+    asset: { version: "2.0", generator: "marble-studio-api-test" },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0 }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    accessors: [
+      {
+        bufferView: 0,
+        componentType: 5126,
+        count: 3,
+        type: "VEC3",
+        min: [0, 0, 0],
+        max: [1, 2, 3],
+      },
+      { bufferView: 1, componentType: 5123, count: 3, type: "SCALAR" },
+    ],
+    buffers: [{ byteLength: 56 }],
+  };
+}
 
 describe("Marble Studio API", () => {
   it("reports health from the database", async () => {
@@ -292,5 +339,140 @@ describe("Marble Studio API", () => {
     expect(raceAfterRejections.body.configHash).toBe(saved.body.configHash);
 
     await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("saves a full TrackConfigV1, rejects unknown obstacles and hashes deterministically", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Track Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const segments = TRACK_SEGMENT_TYPES.slice(0, 8).map((type, index) =>
+      createTrackSegment(type, `${type}-1`, { x: index * 2, y: 0.15, z: index % 2 }),
+    );
+    const obstacleKeysUsed = obstacleKeys().slice(0, 5);
+    const obstacles = obstacleKeysUsed.map((key, index) =>
+      createObstacleInstance(key, `obstacle-${index + 1}`, {
+        x: index,
+        y: 0.5,
+        z: -index,
+      }),
+    );
+    const validConfig = {
+      version: 1 as const,
+      environment: "stadium" as const,
+      segments,
+      obstacles,
+      models: [],
+    };
+
+    const created = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({ name: "Track Document", description: "", config: validConfig })
+      .expect(201);
+    const trackId = created.body.id as string;
+    expect(created.body.configHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.parse(created.body.configJson).segments).toHaveLength(8);
+
+    const saved = await request(baseUrl)
+      .patch(`/api/tracks/${trackId}`)
+      .send({ name: "Track Document", config: validConfig })
+      .expect(200);
+    expect(saved.body.configHash).toMatch(/^[0-9a-f]{64}$/);
+
+    // Re-saving the same document must not move the hash.
+    const resaved = await request(baseUrl)
+      .patch(`/api/tracks/${trackId}`)
+      .send({ name: "Track Document", config: validConfig })
+      .expect(200);
+    expect(resaved.body.configHash).toBe(saved.body.configHash);
+    expect(JSON.parse(saved.body.configJson)).toEqual(JSON.parse(resaved.body.configJson));
+
+    const reloaded = await request(baseUrl).get(`/api/tracks/${trackId}`).expect(200);
+    expect(reloaded.body.configHash).toBe(saved.body.configHash);
+    expect(reloaded.body.configJson).toContain('"obstacles"');
+
+    // Unknown obstacle keys are rejected at save time with a path, not silently
+    // stored for the simulation to trip over later.
+    const unknownKey = JSON.parse(JSON.stringify(validConfig)) as Record<string, unknown>;
+    const unknownObstacles = unknownKey.obstacles as Array<Record<string, unknown>>;
+    unknownObstacles[0] = { ...unknownObstacles[0], key: "mystery-obstacle" };
+    const rejected = await request(baseUrl)
+      .patch(`/api/tracks/${trackId}`)
+      .send({ config: unknownKey })
+      .expect(400);
+    expect(rejected.body.message).toBe("Track has invalid obstacles");
+    expect(rejected.body.details).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: "obstacle", path: "obstacle-1.key" }),
+      ]),
+    );
+    expect(String(rejected.body.details[0].message)).toContain("mystery-obstacle");
+
+    // Schema-level range violations still fail before the registry check.
+    const badRange = JSON.parse(JSON.stringify(validConfig)) as Record<string, unknown>;
+    const badSegments = badRange.segments as Array<Record<string, unknown>>;
+    badSegments[0] = {
+      ...badSegments[0],
+      parameters: { ...(badSegments[0]!.parameters as object), length: 999 },
+    };
+    await request(baseUrl).patch(`/api/tracks/${trackId}`).send({ config: badRange }).expect(400);
+
+    // Nothing above mutated the stored snapshot.
+    const afterRejections = await request(baseUrl).get(`/api/tracks/${trackId}`).expect(200);
+    expect(afterRejections.body.configHash).toBe(saved.body.configHash);
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("validates GLB uploads, stores valid models and serves them back", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Model Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const glb = buildGlb(validGlbJson());
+    const upload = await request(baseUrl)
+      .post(`/api/projects/${projectId}/media/glb`)
+      .send({ name: "test-model.glb", dataBase64: glb.toString("base64") })
+      .expect(201);
+    expect(upload.body.report.valid).toBe(true);
+    expect(upload.body.report.triangleCount).toBe(1);
+    expect(upload.body.mediaAsset.mimeType).toBe("model/gltf-binary");
+    expect(upload.body.mediaAsset.bytes).toBe(glb.byteLength);
+    expect(upload.body.mediaAsset.checksum).toMatch(/^[0-9a-f]{64}$/);
+
+    const download = await fetch(`${baseUrl}/api/media/${upload.body.mediaAsset.id}`);
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-type")).toContain("model/gltf-binary");
+    const downloaded = Buffer.from(await download.arrayBuffer());
+    expect(Buffer.compare(downloaded, glb)).toBe(0);
+
+    // A wrong container magic is rejected with the failing path.
+    const invalid = buildGlb(validGlbJson(), 0x12345678);
+    const rejected = await request(baseUrl)
+      .post(`/api/projects/${projectId}/media/glb`)
+      .send({ name: "broken.glb", dataBase64: invalid.toString("base64") })
+      .expect(400);
+    expect(rejected.body.message).toContain("GLB validation failed");
+    expect(rejected.body.details).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: "header.magic", code: "glb" })]),
+    );
+
+    await request(baseUrl)
+      .post(`/api/projects/${projectId}/media/glb`)
+      .send({ name: "", dataBase64: "AAAA" })
+      .expect(400);
+    await request(baseUrl)
+      .post(`/api/projects/unknown-project/media/glb`)
+      .send({ name: "test.glb", dataBase64: glb.toString("base64") })
+      .expect(404);
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+    // Media rows detach from the project instead of cascading, because the
+    // schema treats assets as reusable library entries.
+    await request(baseUrl).get(`/api/media/${upload.body.mediaAsset.id}`).expect(200);
   });
 });
