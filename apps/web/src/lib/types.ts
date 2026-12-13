@@ -5,6 +5,7 @@ import type {
   RaceStatus,
   RaceType,
 } from "@marble-studio/shared-types";
+import type { RaceEvent, RaceResult } from "@marble-studio/race-engine";
 
 export interface HealthResponse {
   status: "ok";
@@ -110,6 +111,53 @@ export interface RaceParticipantRecord {
   colorPrimary: string;
   colorSecondary: string | null;
   material: MarbleMaterial;
+  placement?: number | null;
+  eliminatedTick?: number | null;
+  isWinner?: boolean;
+}
+
+export type SimulationRunStatus = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED";
+
+/** A persisted RaceResult plus the identity of the simulation that produced it. */
+export interface StoredRunResult extends RaceResult {
+  seed: string;
+  simulationVersion: string;
+  configHash: string;
+  fixedTimestep: number;
+  trace: {
+    checksum: string;
+    bytes: number;
+    frameCount: number;
+    dtSeconds: number;
+  };
+  eventCount: number;
+}
+
+export interface RaceRunSummary {
+  id: string;
+  raceId: string;
+  status: SimulationRunStatus;
+  seed: string;
+  simulationVersion: string;
+  configHash: string;
+  fixedTimestep: number;
+  frameCount: number | null;
+  durationTicks: number | null;
+  traceBytes: number | null;
+  traceChecksum: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  traceUrl: string;
+  eventsUrl: string;
+  track: { id: string; name: string; configHash: string } | null;
+  result: StoredRunResult | null;
+  reused: boolean;
+}
+
+export interface RunEventRecord extends RaceEvent {
+  seconds: number;
 }
 
 export interface RaceParticipantsSaveResult {

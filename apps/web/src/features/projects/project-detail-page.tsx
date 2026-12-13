@@ -13,11 +13,13 @@ import {
   ArrowRight,
   Camera,
   Clapperboard,
+  Flag,
   Image as ImageIcon,
   Map as MapIcon,
   Pencil,
   Trash2,
   Wand2,
+  type LucideIcon,
 } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
@@ -29,7 +31,17 @@ import { useApiQuery } from "@/lib/use-api-query";
 import { ErrorBanner } from "../shared/error-banner";
 import { DeleteProjectDialog, RenameProjectDialog } from "./project-dialogs";
 
-const modules = [
+interface ProjectModule {
+  title: string;
+  phase: string;
+  description: string;
+  icon: LucideIcon;
+  to: string;
+  available?: boolean;
+  action?: string;
+}
+
+const modules: ProjectModule[] = [
   {
     title: "Race Designer",
     phase: "Phase 3",
@@ -37,6 +49,7 @@ const modules = [
     icon: Wand2,
     to: "designer",
     available: true,
+    action: "Open designer",
   },
   {
     title: "Track Builder",
@@ -45,6 +58,17 @@ const modules = [
     icon: MapIcon,
     to: "track",
     available: true,
+    action: "Open builder",
+  },
+  {
+    title: "Race Day",
+    phase: "Phase 5",
+    description:
+      "Run a deterministic 60 Hz race on a saved track, replay the trace and review persisted standings.",
+    icon: Flag,
+    to: "races",
+    available: true,
+    action: "Open race day",
   },
   {
     title: "Camera System",
@@ -184,11 +208,7 @@ export function ProjectDetailPage() {
               <p className="mt-4 font-medium">{module.title}</p>
               <p className="mt-1 text-sm text-muted-foreground">{module.description}</p>
               <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-primary">
-                {module.available
-                  ? module.to === "designer"
-                    ? "Open designer"
-                    : "Open builder"
-                  : "Not built yet"}
+                {module.available ? (module.action ?? "Open") : "Not built yet"}
                 <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
               </span>
             </Link>
@@ -200,10 +220,10 @@ export function ProjectDetailPage() {
         <CardHeader>
           <CardTitle>Project scope</CardTitle>
           <CardDescription>
-            Races and their participant snapshots persist through the Race Designer, and track
-            layouts persist through the Track Builder. Camera and render screens are added in their
-            roadmap phases; their cards above explain what is missing instead of showing mock
-            controls.
+            Races and their participant snapshots persist through the Race Designer, track layouts
+            persist through the Track Builder, and Race Day runs them at a fixed 60 Hz and stores
+            the trace plus final standings. Camera and render screens are added in their roadmap
+            phases; their cards above explain what is missing instead of showing mock controls.
           </CardDescription>
         </CardHeader>
       </Card>

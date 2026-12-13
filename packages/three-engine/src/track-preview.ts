@@ -1,6 +1,7 @@
 import {
   buildTrackSegment,
   getTrackEnvironment,
+  MARBLE_RADIUS_M,
   multiplyQuat,
   type GeometryData,
   type Quat,
@@ -116,6 +117,7 @@ export class TrackPreviewScene {
   private readonly segmentGroup = new THREE.Group();
   private readonly obstacleGroup = new THREE.Group();
   private readonly modelGroup = new THREE.Group();
+  private readonly marbleGroup = new THREE.Group();
   private readonly segmentObjects = new Map<string, THREE.Object3D>();
   private readonly obstacleObjects = new Map<string, THREE.Object3D>();
   private readonly modelPlacements: ModelPlacement[] = [];
@@ -125,6 +127,12 @@ export class TrackPreviewScene {
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointer = new THREE.Vector2();
   private readonly motionQuaternion = new THREE.Quaternion();
+  private readonly marbleMatrix = new THREE.Matrix4();
+  private readonly marblePosition = new THREE.Vector3();
+  private readonly marbleRotation = new THREE.Quaternion();
+  private readonly marbleScale = new THREE.Vector3(1, 1, 1);
+  private marbles: THREE.InstancedMesh | null = null;
+  private marbleCount = 0;
   private selection: THREE.Box3Helper | null = null;
   private selectedId: string | null = null;
   private elapsedSeconds = 0;
@@ -149,7 +157,13 @@ export class TrackPreviewScene {
 
     this.camera = new THREE.PerspectiveCamera(44, options.width / options.height, 0.1, 320);
 
-    this.scene.add(this.environmentGroup, this.segmentGroup, this.obstacleGroup, this.modelGroup);
+    this.scene.add(
+      this.environmentGroup,
+      this.segmentGroup,
+      this.obstacleGroup,
+      this.modelGroup,
+      this.marbleGroup,
+    );
     this.buildLights();
     this.rebuild();
   }
@@ -218,6 +232,79 @@ export class TrackPreviewScene {
     this.rebuildModels();
   }
 
+  /** Installs the replay marble batch; colors follow participant seed order. */
+  setMarbles(colors: readonly string[]): void {
+    this.clearMarbles();
+    if (colors.length === 0) {
+      return;
+    }
+    const geometry = new THREE.SphereGeometry(MARBLE_RADIUS_M, 20, 14);
+    const material = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.22,
+      metalness: 0.1,
+    });
+    const mesh = new THREE.InstancedMesh(geometry, material, colors.length);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    // One batch is culled as a single object, so never cull the whole field.
+    mesh.frustumCulled = false;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    colors.forEach((color, index) => {
+      mesh.setColorAt(index, colorFrom(color));
+    });
+    if (mesh.instanceColor) {
+      mesh.instanceColor.needsUpdate = true;
+    }
+    this.marbles = mesh;
+    this.marbleCount = colors.length;
+    this.marbleGroup.add(mesh);
+  }
+
+  /**
+   * Applies one trace frame (`pos3 + quat4` per marble). Marbles listed in
+   * `hidden` are scaled to zero, matching the physics bodies that are disabled
+   * after an elimination or a finish.
+   */
+  updateMarbles(transforms: Float32Array, hidden?: ReadonlySet<number>): void {
+    const mesh = this.marbles;
+    if (!mesh) {
+      return;
+    }
+    if (transforms.length < this.marbleCount * 7) {
+      throw new RangeError("Transform buffer does not cover every marble");
+    }
+    for (let index = 0; index < this.marbleCount; index += 1) {
+      const offset = index * 7;
+      this.marblePosition.set(
+        transforms[offset]!,
+        transforms[offset + 1]!,
+        transforms[offset + 2]!,
+      );
+      this.marbleRotation.set(
+        transforms[offset + 3]!,
+        transforms[offset + 4]!,
+        transforms[offset + 5]!,
+        transforms[offset + 6]!,
+      );
+      this.marbleScale.setScalar(hidden?.has(index) ? 0 : 1);
+      this.marbleMatrix.compose(this.marblePosition, this.marbleRotation, this.marbleScale);
+      mesh.setMatrixAt(index, this.marbleMatrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  clearMarbles(): void {
+    if (this.marbles) {
+      this.marbles.removeFromParent();
+      this.marbles.geometry.dispose();
+      (this.marbles.material as THREE.Material).dispose();
+      this.marbles.dispose();
+      this.marbles = null;
+    }
+    this.marbleCount = 0;
+  }
+
   /** Returns the element id under a canvas client coordinate, if any. */
   pick(clientX: number, clientY: number): string | null {
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -265,6 +352,7 @@ export class TrackPreviewScene {
 
   dispose(): void {
     this.select(null);
+    this.clearMarbles();
     disposeObject(this.environmentGroup);
     disposeObject(this.segmentGroup);
     disposeObject(this.obstacleGroup);

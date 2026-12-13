@@ -10,7 +10,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@marble-studio/obstacle-library": "workspace:*",
     "@marble-studio/physics-engine": "workspace:*",
+    "@marble-studio/race-engine": "workspace:*",
     "@marble-studio/shared-types": "workspace:*",
     "@marble-studio/simulation-core": "workspace:*",
     "@marble-studio/three-engine": "workspace:*",
@@ -21,8 +23,7 @@
     "react-router-dom": "7.18.7",
     "socket.io-client": "4.8.4",
     "three": "0.187.0",
-    "zustand": "5.1.0",
-    "@marble-studio/obstacle-library": "workspace:*"
+    "zustand": "5.1.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",

@@ -4,6 +4,8 @@ import type {
   ProjectUpdate,
   RaceCreate,
   RaceParticipantInput,
+  RaceSimulateInput,
+  RaceUpdate,
   TrackCreate,
   TrackUpdate,
 } from "@marble-studio/shared-types";
@@ -16,7 +18,9 @@ import type {
   ProjectSummary,
   RaceParticipantRecord,
   RaceParticipantsSaveResult,
+  RaceRunSummary,
   RaceSummary,
+  RunEventRecord,
   TrackRecord,
 } from "./types";
 
@@ -94,6 +98,17 @@ export const api = {
         body: JSON.stringify(input),
       }),
     remove: (id: string) => request<{ id: string }>(`/races/${id}`, { method: "DELETE" }),
+    update: (id: string, input: RaceUpdate) =>
+      request<RaceSummary>(`/races/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify(input),
+      }),
+    simulate: (id: string, input: RaceSimulateInput = {}) =>
+      request<RaceRunSummary>(`/races/${id}/simulate`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    runs: (id: string) => request<RaceRunSummary[]>(`/races/${id}/runs`),
     participants: {
       list: (raceId: string) => request<RaceParticipantRecord[]>(`/races/${raceId}/participants`),
       replace: (raceId: string, participants: RaceParticipantInput[]) =>
@@ -125,5 +140,26 @@ export const api = {
         body: JSON.stringify(input),
       }),
     fileUrl: (id: string) => `${API_ORIGIN}/api/media/${id}`,
+  },
+  runs: {
+    get: (id: string) => request<RaceRunSummary>(`/runs/${id}`),
+    events: (id: string) =>
+      request<{ runId: string; events: RunEventRecord[] }>(`/runs/${id}/events`),
+    trace: async (id: string): Promise<ArrayBuffer> => {
+      const response = await fetch(`${API_ORIGIN}/api/runs/${id}/trace`);
+      if (!response.ok) {
+        let message = `Trace request failed with status ${response.status}`;
+        try {
+          const payload = (await response.json()) as { message?: unknown };
+          if (typeof payload.message === "string") {
+            message = payload.message;
+          }
+        } catch {
+          // Keep the status-based message.
+        }
+        throw new ApiError(message, response.status);
+      }
+      return response.arrayBuffer();
+    },
   },
 };

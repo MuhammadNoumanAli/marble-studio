@@ -33,6 +33,18 @@ const TrackBuilderPage = lazy(() =>
   })),
 );
 
+const RaceDayPage = lazy(() =>
+  import("@/features/race/race-day-page").then((module) => ({
+    default: module.RaceDayPage,
+  })),
+);
+
+const RaceReplayPage = lazy(() =>
+  import("@/features/race/race-replay-page").then((module) => ({
+    default: module.RaceReplayPage,
+  })),
+);
+
 export function App() {
   return (
     <AppErrorBoundary>
@@ -70,6 +82,22 @@ export function App() {
             element={
               <Suspense fallback={<Skeleton className="h-96 w-full" />}>
                 <TrackBuilderPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="projects/:projectId/races"
+            element={
+              <Suspense fallback={<Skeleton className="h-96 w-full" />}>
+                <RaceDayPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="projects/:projectId/races/:raceId"
+            element={
+              <Suspense fallback={<Skeleton className="h-96 w-full" />}>
+                <RaceReplayPage />
               </Suspense>
             }
           />

@@ -230,9 +230,18 @@ importers:
       '@marble-studio/obstacle-library':
         specifier: workspace:*
         version: link:../../packages/obstacle-library
+      '@marble-studio/physics-engine':
+        specifier: workspace:*
+        version: link:../../packages/physics-engine
+      '@marble-studio/race-engine':
+        specifier: workspace:*
+        version: link:../../packages/race-engine
       '@marble-studio/shared-types':
         specifier: workspace:*
         version: link:../../packages/shared-types
+      '@marble-studio/simulation-core':
+        specifier: workspace:*
+        version: link:../../packages/simulation-core
       '@nestjs/common':
         specifier: 12.6.3
         version: 12.6.3(reflect-metadata@0.2.2)(rxjs@7.8.2)(supports-color@7.2.0)
@@ -315,6 +324,9 @@ importers:
       '@marble-studio/physics-engine':
         specifier: workspace:*
         version: link:../../packages/physics-engine
+      '@marble-studio/race-engine':
+        specifier: workspace:*
+        version: link:../../packages/race-engine
       '@marble-studio/shared-types':
         specifier: workspace:*
         version: link:../../packages/shared-types
@@ -417,6 +429,19 @@ importers:
       zod:
         specifier: 4.6.7
         version: 4.6.7
+
+  packages/race-engine:
+    dependencies:
+      '@marble-studio/shared-types':
+        specifier: workspace:*
+        version: link:../shared-types
+    devDependencies:
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@types/node@22.20.8)(vite@7.3.8(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15))
 
   packages/shared-types:
     dependencies:
