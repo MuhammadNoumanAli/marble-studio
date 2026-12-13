@@ -27,6 +27,12 @@ const RaceDesignerPage = lazy(() =>
   })),
 );
 
+const TrackBuilderPage = lazy(() =>
+  import("@/features/track/track-builder-page").then((module) => ({
+    default: module.TrackBuilderPage,
+  })),
+);
+
 export function App() {
   return (
     <AppErrorBoundary>
@@ -61,7 +67,11 @@ export function App() {
           />
           <Route
             path="projects/:projectId/track"
-            element={<NotAvailablePage title="Track Builder" phase="4" />}
+            element={
+              <Suspense fallback={<Skeleton className="h-96 w-full" />}>
+                <TrackBuilderPage />
+              </Suspense>
+            }
           />
           <Route
             path="projects/:projectId/cameras"

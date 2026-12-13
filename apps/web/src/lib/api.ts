@@ -1,18 +1,23 @@
 import type {
+  GlbUpload,
   ProjectCreate,
   ProjectUpdate,
   RaceCreate,
   RaceParticipantInput,
+  TrackCreate,
+  TrackUpdate,
 } from "@marble-studio/shared-types";
 import type {
   ApiErrorDetail,
   AppSettings,
   DashboardSummary,
+  GlbUploadResult,
   HealthResponse,
   ProjectSummary,
   RaceParticipantRecord,
   RaceParticipantsSaveResult,
   RaceSummary,
+  TrackRecord,
 } from "./types";
 
 export const API_ORIGIN = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:4000";
@@ -97,5 +102,28 @@ export const api = {
           body: JSON.stringify({ participants }),
         }),
     },
+  },
+  tracks: {
+    list: (projectId: string) => request<TrackRecord[]>(`/projects/${projectId}/tracks`),
+    get: (id: string) => request<TrackRecord>(`/tracks/${id}`),
+    create: (projectId: string, input: TrackCreate) =>
+      request<TrackRecord>(`/projects/${projectId}/tracks`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    update: (id: string, input: TrackUpdate) =>
+      request<TrackRecord>(`/tracks/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify(input),
+      }),
+    remove: (id: string) => request<{ id: string }>(`/tracks/${id}`, { method: "DELETE" }),
+  },
+  media: {
+    uploadGlb: (projectId: string, input: GlbUpload) =>
+      request<GlbUploadResult>(`/projects/${projectId}/media/glb`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    fileUrl: (id: string) => `${API_ORIGIN}/api/media/${id}`,
   },
 };

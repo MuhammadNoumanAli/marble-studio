@@ -44,6 +44,7 @@ const modules = [
     description: "Environments, track components and the obstacle library.",
     icon: MapIcon,
     to: "track",
+    available: true,
   },
   {
     title: "Camera System",
@@ -183,7 +184,11 @@ export function ProjectDetailPage() {
               <p className="mt-4 font-medium">{module.title}</p>
               <p className="mt-1 text-sm text-muted-foreground">{module.description}</p>
               <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-primary">
-                {module.available ? "Open designer" : "Not built yet"}
+                {module.available
+                  ? module.to === "designer"
+                    ? "Open designer"
+                    : "Open builder"
+                  : "Not built yet"}
                 <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
               </span>
             </Link>
@@ -195,9 +200,10 @@ export function ProjectDetailPage() {
         <CardHeader>
           <CardTitle>Project scope</CardTitle>
           <CardDescription>
-            Races and their participant snapshots persist today through the Race Designer. Track,
-            camera and render screens are added in their roadmap phases; their cards above explain
-            what is missing instead of showing mock controls.
+            Races and their participant snapshots persist through the Race Designer, and track
+            layouts persist through the Track Builder. Camera and render screens are added in their
+            roadmap phases; their cards above explain what is missing instead of showing mock
+            controls.
           </CardDescription>
         </CardHeader>
       </Card>

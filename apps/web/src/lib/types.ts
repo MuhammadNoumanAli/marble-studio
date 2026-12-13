@@ -1,4 +1,5 @@
 import type {
+  GlbValidationReport,
   MarbleMaterial,
   ProjectStatus,
   RaceStatus,
@@ -115,6 +116,37 @@ export interface RaceParticipantsSaveResult {
   participantCount: number;
   configHash: string;
   participants: RaceParticipantRecord[];
+}
+
+export interface TrackRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  description: string;
+  configVersion: number;
+  configJson: string;
+  configHash: string;
+  createdAt: string;
+  updatedAt: string;
+  _count?: { races: number };
+}
+
+export interface MediaAssetRecord {
+  id: string;
+  projectId: string | null;
+  type: string;
+  name: string;
+  relativePath: string;
+  mimeType: string;
+  bytes: number;
+  checksum: string;
+  metadataJson: string;
+  createdAt: string;
+}
+
+export interface GlbUploadResult {
+  mediaAsset: MediaAssetRecord;
+  report: GlbValidationReport;
 }
 
 export interface ApiErrorDetail {
