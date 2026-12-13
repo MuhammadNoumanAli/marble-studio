@@ -102,6 +102,11 @@ Exit criteria
 
 ## Phase 5 — Race engine, elimination, results (~3–4 days)
 
+Status: **implemented** — pending acceptance review. The deterministic race engine, sensor
+elimination/finish detection, checksummed trace replay, persisted runs with reuse by config hash
+and the Race Day results screens are in place; the Phase 5 exit criteria are covered by Vitest,
+API integration and a Playwright race-day test.
+
 Scope
 
 - Modes: last marble standing, finish-line, multi-round elimination, survival, tournament.

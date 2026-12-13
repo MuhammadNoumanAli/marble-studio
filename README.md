@@ -7,7 +7,9 @@ Rapier physics, the Three.js viewport, GPU diagnostics and the first benchmark l
 the 250-country catalog, rasterized flag textures, the flag atlas and marble materials, and the
 Race Designer roster persistence. Phase 4 adds the track builder: six environments, ten segment
 types, the data-driven obstacle library, shared preview/physics geometry, and validated GLB
-model import.
+model import. Phase 5 adds the deterministic race engine: all five modes, sensor-driven
+elimination and finish detection, persisted simulation runs, a checksummed trace replay and the
+Race Day results screens.
 
 The architecture package lives in [`docs/`](docs/). Scope comes from
 [`docs/07-roadmap.md`](docs/07-roadmap.md); measured results live in
@@ -98,6 +100,35 @@ scripts             probes, benchmarks, disk check, country/flag generation and 
 tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder and WebGL tests
 storage             Runtime data (database, traces, renders, exports); git-ignored
 ```
+
+## Phase 5 status
+
+- `race-engine` consumes per-tick `RaceFrame` snapshots and owns progression, not physics:
+  `LAST_STANDING`, `FINISH_LINE`, `MULTI_ROUND`, `SURVIVAL` and `TOURNAMENT` share one heat state
+  machine, countdown/start/elimination/finish/winner/celebration events, and deterministic
+  tie-breaks (deepest fall first, then seed index; finishes by arrival order; survivors by seed).
+- Physics stays at a fixed 60 Hz step. The runner writes an `MST1` trace (positions, quaternions
+  and per-marble state per frame) plus a canonical checksum; repeating a run with the same seed,
+  roster, track and rules reproduces both the standings and the checksum byte for byte.
+- `POST /api/races/:id/simulate` persists a `SimulationRun` with placements, `eliminatedTick` and
+  `isWinner`. Runs are reused by canonical `configHash`; `{ force: true }` re-simulates and keeps
+  the same checksum. Traces stream from `/api/runs/:id/trace` with an `X-Trace-Checksum` header,
+  and events from `/api/runs/:id/events`.
+- `/projects/:projectId/races` is Race Day: choose a saved track per race, simulate, then open the
+  replay. The replay page renders the persisted trace with instanced marbles, interpolation
+  between frames, hidden marbles after elimination/finish, play/pause/scrub/speed controls, a live
+  leaderboard, the event feed, a winner card and the final standings table.
+- Elimination sensors and finish-line overlaps are emitted by the physics engine from Rapier
+  collision events. The engine ignores elimination input in `NONE` mode, honors `ZONE_ONLY`, and
+  records a marble that finishes and falls on the same tick as finished.
+- The Phase 4 GLB audit items are closed: a 30 MB byte cap, buffer-view/accessor range, alignment
+  and stride checks, embedded-image enforcement, finite node transforms and finite accessor
+  bounds. Parsed GLB GPU resources are disposed when the builder or replay unmounts.
+- Coverage: 30 heat tests (elimination ordering, duplicate prevention, finish detection,
+  completion, repeatability, duration clamp), 9 series tests, 6 template tests, 7 sensor tests,
+  API integration tests for finish-line and elimination-zone races, run reuse/force and GLB
+  rejection, and a Playwright race-day spec (simulate → replay → standings → reuse/force).
+- Not included yet: cameras, video capture, audio, thumbnails and YouTube publishing.
 
 ## Phase 4 status
 
