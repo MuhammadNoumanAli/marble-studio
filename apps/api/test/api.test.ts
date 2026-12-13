@@ -11,6 +11,7 @@ import {
   type TrackSegment,
 } from "@marble-studio/shared-types";
 import { createObstacleInstance, obstacleKeys } from "@marble-studio/obstacle-library";
+import { verifyTraceBundle } from "@marble-studio/simulation-core";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BUILT_IN_OBSTACLES } from "../prisma/seed-data.js";
@@ -627,7 +628,7 @@ describe("Marble Studio API", () => {
     expect(first.body.reused).toBe(false);
     expect(first.body.traceChecksum).toMatch(/^[0-9a-f]{64}$/);
     expect(first.body.frameCount).toBeGreaterThan(1);
-    expect(first.body.durationTicks).toBe(first.body.frameCount - 1);
+    expect(first.body.durationTicks).toBe(first.body.frameCount);
     expect(first.body.result.completionReason).toBe("ALL_FINISHED");
     expect(first.body.result.standings).toHaveLength(10);
     expect(first.body.result.finishedCount).toBe(10);
@@ -642,8 +643,24 @@ describe("Marble Studio API", () => {
     expect(trace.headers.get("content-type")).toContain("application/octet-stream");
     expect(trace.headers.get("x-trace-checksum")).toBe(first.body.traceChecksum);
     const traceBytes = Buffer.from(await trace.arrayBuffer());
-    expect(traceBytes.byteLength).toBe(first.body.traceBytes);
     expect(traceBytes.subarray(0, 4).toString("ascii")).toBe("MST1");
+
+    const rawEvents = await fetch(`${baseUrl}${first.body.eventsFileUrl}`);
+    expect(rawEvents.status).toBe(200);
+    expect(rawEvents.headers.get("content-type")).toContain("application/x-ndjson");
+    const rawEventsBytes = Buffer.from(await rawEvents.arrayBuffer());
+    expect(traceBytes.byteLength + rawEventsBytes.byteLength).toBe(first.body.traceBytes);
+    const parsedTrace = await verifyTraceBundle(traceBytes, rawEventsBytes, {
+      checksum: first.body.traceChecksum,
+      traceBytes: first.body.traceBytes,
+    });
+    expect(parsedTrace.marbleCount).toBe(10);
+    expect(parsedTrace.snapshotCount).toBe(first.body.frameCount);
+    expect(parsedTrace.durationTicks).toBe(first.body.durationTicks);
+    expect(parsedTrace.combinedChecksum).toBe(first.body.traceChecksum);
+    expect(parsedTrace.participants.map((entry) => entry.seedIndex)).toEqual(
+      Array.from({ length: 10 }, (_, index) => index),
+    );
 
     const events = await request(baseUrl).get(first.body.eventsUrl).expect(200);
     const eventTypes = events.body.events.map((entry: { type: string }) => entry.type);
@@ -813,6 +830,430 @@ describe("Marble Studio API", () => {
       .send({ name: "Unknown Template", templateKey: "does-not-exist" })
       .expect(400);
     expect(templateProject.body.message).toContain("Unknown race template");
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("gates a three-second countdown in the trace timeline", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Countdown Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const finishLine = createTrackSegment("finish-line", "finish-1", {
+      x: 0,
+      y: 0.05,
+      z: 0,
+    }) as Extract<TrackSegment, { type: "finish-line" }>;
+    finishLine.parameters.width = 10;
+    finishLine.parameters.depth = 6;
+    const track = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({
+        name: "Countdown Arena",
+        config: {
+          version: 1,
+          environment: "stadium",
+          segments: [finishLine],
+          obstacles: [],
+          models: [],
+        },
+      })
+      .expect(201);
+
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({
+        name: "Countdown Opener",
+        seed: "0011223344556677",
+        raceType: "FINISH_LINE",
+        trackId: track.body.id,
+        config: {
+          rules: {
+            maxDurationSec: 30,
+            countdownSec: 3,
+            eliminationMode: "NONE",
+            finishLineRequired: true,
+          },
+        },
+      })
+      .expect(201);
+    const raceId = race.body.id as string;
+    await request(baseUrl)
+      .put(`/api/races/${raceId}/participants`)
+      .send({
+        participants: COUNTRIES.slice(0, 4).map((country, index) => ({
+          countryCode: country.code,
+          colorPrimary: `#${(0x303030 + index * 0x020202).toString(16).padStart(6, "0").slice(-6)}`,
+          colorSecondary: "#667788",
+          marbleSize: 0.2,
+          marbleMass: 1,
+          material: "glass" as const,
+        })),
+      })
+      .expect(200);
+
+    const run = await request(baseUrl).post(`/api/races/${raceId}/simulate`).send({}).expect(201);
+    expect(run.body.result.countdownTicks).toBe(180);
+    expect(run.body.result.raceStartTick).toBe(180);
+    expect(run.body.result.countdownSeconds).toBe(3);
+
+    const events = await request(baseUrl).get(run.body.eventsUrl).expect(200);
+    const countdown = events.body.events.find(
+      (entry: { type: string }) => entry.type === "race.countdown",
+    );
+    const start = events.body.events.find((entry: { type: string }) => entry.type === "race.start");
+    expect(countdown.tick).toBe(0);
+    expect(countdown.data.ticks).toBe(180);
+    expect(start.tick).toBe(180);
+    const finishes = events.body.events.filter(
+      (entry: { type: string; tick: number }) => entry.type === "finish",
+    );
+    expect(finishes.length).toBe(4);
+    expect(finishes.every((entry: { tick: number }) => entry.tick > 180)).toBe(true);
+
+    const traceBytes = Buffer.from(
+      await (await fetch(`${baseUrl}${run.body.traceUrl}`)).arrayBuffer(),
+    );
+    const eventsBytes = Buffer.from(
+      await (await fetch(`${baseUrl}${run.body.eventsFileUrl}`)).arrayBuffer(),
+    );
+    const parsed = await verifyTraceBundle(traceBytes, eventsBytes, {
+      checksum: run.body.traceChecksum,
+      traceBytes: run.body.traceBytes,
+    });
+    expect(parsed.ticks[0]).toBe(0);
+    expect(parsed.ticks[180]).toBe(180);
+    expect(parsed.ticks[181]).toBe(181);
+    const stride = parsed.marbleCount * 7;
+    const spawn = parsed.frames.subarray(0, stride);
+    for (let tick = 1; tick <= 180; tick += 1) {
+      const frame = parsed.frames.subarray(tick * stride, (tick + 1) * stride);
+      expect(Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength)).toEqual(
+        Buffer.from(spawn.buffer, spawn.byteOffset, spawn.byteLength),
+      );
+    }
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("executes every multi-round heat, advances the top half and persists series history", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Multi Round Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const finishLine = createTrackSegment("finish-line", "finish-1", {
+      x: 0,
+      y: 0.05,
+      z: 0,
+    }) as Extract<TrackSegment, { type: "finish-line" }>;
+    finishLine.parameters.width = 12;
+    finishLine.parameters.depth = 6;
+    const track = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({
+        name: "Round Arena",
+        config: {
+          version: 1,
+          environment: "stadium",
+          segments: [finishLine],
+          obstacles: [],
+          models: [],
+        },
+      })
+      .expect(201);
+
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({
+        name: "Three Round Series",
+        seed: "1111222233334444",
+        raceType: "MULTI_ROUND",
+        trackId: track.body.id,
+        config: {
+          rules: { rounds: 3, countdownSec: 0, maxDurationSec: 6, eliminationMode: "NONE" },
+        },
+      })
+      .expect(201);
+    const raceId = race.body.id as string;
+    await request(baseUrl)
+      .put(`/api/races/${raceId}/participants`)
+      .send({
+        participants: COUNTRIES.slice(0, 10).map((country, index) => ({
+          countryCode: country.code,
+          colorPrimary: `#${(0x404040 + index * 0x010101).toString(16).padStart(6, "0").slice(-6)}`,
+          colorSecondary: "#778899",
+          marbleSize: 0.2,
+          marbleMass: 1,
+          material: "glass" as const,
+        })),
+      })
+      .expect(200);
+
+    const first = await request(baseUrl).post(`/api/races/${raceId}/simulate`).send({}).expect(201);
+    expect(first.body.result.completed).toBe(true);
+    const series = first.body.result.series;
+    expect(series.roundsExecuted).toBe(3);
+    expect(series.heatCount).toBe(3);
+    expect(
+      series.heats.map((heat: { startTick: number; endTick: number }) => heat.startTick),
+    ).toEqual([0, series.heats[0].endTick + 1, series.heats[1].endTick + 1]);
+    expect(series.heats[0].participantIds).toHaveLength(10);
+    expect(series.heats[1].participantIds).toHaveLength(5);
+    expect(series.heats[2].participantIds).toHaveLength(3);
+    expect(series.heats[0].advancedParticipantIds).toHaveLength(5);
+    expect(series.heats[1].advancedParticipantIds).toHaveLength(3);
+    expect(series.heats[2].advancedParticipantIds).toHaveLength(1);
+    expect(new Set(series.heats[0].participantIds).size).toBe(10);
+    expect(series.heats[1].participantIds.sort()).toEqual(
+      [...series.heats[0].advancedParticipantIds].sort(),
+    );
+    expect(series.heats[2].participantIds.sort()).toEqual(
+      [...series.heats[1].advancedParticipantIds].sort(),
+    );
+    expect(first.body.result.winner.placement).toBe(1);
+    expect(first.body.result.winner.participantId).toBe(series.heats[2].advancedParticipantIds[0]);
+    expect(
+      first.body.result.standings.map((entry: { placement: number }) => entry.placement),
+    ).toEqual(Array.from({ length: 10 }, (_, index) => index + 1));
+    expect(
+      series.heats.every((heat: { participantIds: string[] }) =>
+        heat.participantIds.every(
+          (participantId: string) => typeof participantId === "string" && participantId.length > 0,
+        ),
+      ),
+    ).toBe(true);
+
+    const heatRows = await request(baseUrl).get(first.body.heatsUrl).expect(200);
+    expect(heatRows.body).toHaveLength(3);
+    expect(
+      heatRows.body.map((row: { round: number; heat: number }) => [row.round, row.heat]),
+    ).toEqual([
+      [1, 0],
+      [2, 0],
+      [3, 0],
+    ]);
+    expect(heatRows.body.every((row: { countdownTicks: number }) => row.countdownTicks === 0)).toBe(
+      true,
+    );
+
+    const traceBytes = Buffer.from(
+      await (await fetch(`${baseUrl}${first.body.traceUrl}`)).arrayBuffer(),
+    );
+    const eventsBytes = Buffer.from(
+      await (await fetch(`${baseUrl}${first.body.eventsFileUrl}`)).arrayBuffer(),
+    );
+    const parsed = await verifyTraceBundle(traceBytes, eventsBytes, {
+      checksum: first.body.traceChecksum,
+      traceBytes: first.body.traceBytes,
+    });
+    expect(parsed.marbleCount).toBe(10);
+    expect(parsed.snapshotCount).toBe(first.body.frameCount);
+    expect(parsed.durationTicks).toBe(first.body.durationTicks);
+
+    const forced = await request(baseUrl)
+      .post(`/api/races/${raceId}/simulate`)
+      .send({ force: true })
+      .expect(201);
+    expect(forced.body.traceChecksum).toBe(first.body.traceChecksum);
+    expect(forced.body.result.standings).toEqual(first.body.result.standings);
+    expect(forced.body.result.series).toEqual(first.body.result.series);
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("executes a tournament bracket with byes and one champion", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Tournament Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const finishLine = createTrackSegment("finish-line", "finish-1", {
+      x: 0,
+      y: 0.05,
+      z: 0,
+    }) as Extract<TrackSegment, { type: "finish-line" }>;
+    finishLine.parameters.width = 12;
+    finishLine.parameters.depth = 6;
+    const track = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({
+        name: "Bracket Arena",
+        config: {
+          version: 1,
+          environment: "stadium",
+          segments: [finishLine],
+          obstacles: [],
+          models: [],
+        },
+      })
+      .expect(201);
+
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({
+        name: "Five Marble Bracket",
+        seed: "aaaabbbbccccdddd",
+        raceType: "TOURNAMENT",
+        trackId: track.body.id,
+        config: {
+          rules: {
+            tournamentHeatSize: 2,
+            countdownSec: 0,
+            maxDurationSec: 6,
+            eliminationMode: "FALL_BELOW_Y",
+          },
+        },
+      })
+      .expect(201);
+    const raceId = race.body.id as string;
+    await request(baseUrl)
+      .put(`/api/races/${raceId}/participants`)
+      .send({
+        participants: COUNTRIES.slice(0, 5).map((country, index) => ({
+          countryCode: country.code,
+          colorPrimary: `#${(0x505050 + index * 0x010101).toString(16).padStart(6, "0").slice(-6)}`,
+          colorSecondary: "#8899aa",
+          marbleSize: 0.2,
+          marbleMass: 1,
+          material: "glass" as const,
+        })),
+      })
+      .expect(200);
+
+    const run = await request(baseUrl).post(`/api/races/${raceId}/simulate`).send({}).expect(201);
+    const series = run.body.result.series;
+    expect(series.roundsExecuted).toBe(3);
+    expect(series.heatCount).toBe(6);
+    const byes = series.heats.filter((heat: { bye: boolean }) => heat.bye);
+    expect(byes.length).toBeGreaterThanOrEqual(2);
+
+    const rounds = new Map<number, { participantIds: string[]; advanced: string[] }[]>();
+    for (const heat of series.heats) {
+      const bucket = rounds.get(heat.round) ?? [];
+      bucket.push({ participantIds: heat.participantIds, advanced: heat.advancedParticipantIds });
+      rounds.set(heat.round, bucket);
+    }
+    expect([...rounds.keys()].sort()).toEqual([1, 2, 3]);
+    for (const heats of rounds.values()) {
+      const participants = heats.flatMap((heat) => heat.participantIds);
+      expect(new Set(participants).size).toBe(participants.length);
+      const advanced = heats.flatMap((heat) => heat.advanced);
+      expect(advanced).toHaveLength(heats.length);
+      expect(new Set(advanced).size).toBe(advanced.length);
+    }
+    const finalHeat = series.heats[series.heats.length - 1];
+    expect(finalHeat.round).toBe(3);
+    expect(finalHeat.advancedParticipantIds).toHaveLength(1);
+    expect(run.body.result.winner.participantId).toBe(finalHeat.advancedParticipantIds[0]);
+    expect(run.body.result.winner.placement).toBe(1);
+    expect(
+      run.body.result.standings.map((entry: { placement: number }) => entry.placement),
+    ).toEqual([1, 2, 3, 4, 5]);
+
+    const heatRows = await request(baseUrl).get(run.body.heatsUrl).expect(200);
+    expect(heatRows.body).toHaveLength(6);
+    expect(heatRows.body.map((row: { round: number }) => row.round)).toEqual([1, 1, 1, 2, 2, 3]);
+
+    const traceBytes = Buffer.from(
+      await (await fetch(`${baseUrl}${run.body.traceUrl}`)).arrayBuffer(),
+    );
+    const eventsBytes = Buffer.from(
+      await (await fetch(`${baseUrl}${run.body.eventsFileUrl}`)).arrayBuffer(),
+    );
+    const parsed = await verifyTraceBundle(traceBytes, eventsBytes, {
+      checksum: run.body.traceChecksum,
+      traceBytes: run.body.traceBytes,
+    });
+    expect(parsed.marbleCount).toBe(5);
+    expect(parsed.snapshotCount).toBe(run.body.frameCount);
+    const eventTypes = (await request(baseUrl).get(run.body.eventsUrl).expect(200)).body.events.map(
+      (entry: { type: string }) => entry.type,
+    );
+    expect(eventTypes).toContain("series.end");
+    expect(eventTypes.filter((type: string) => type === "series.heat")).toHaveLength(6);
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("serializes concurrent simulations for one race and reuses the completed run", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Concurrency Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const finishLine = createTrackSegment("finish-line", "finish-1", {
+      x: 0,
+      y: 0.05,
+      z: 0,
+    }) as Extract<TrackSegment, { type: "finish-line" }>;
+    finishLine.parameters.width = 8;
+    finishLine.parameters.depth = 6;
+    const track = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({
+        name: "Concurrency Arena",
+        config: {
+          version: 1,
+          environment: "stadium",
+          segments: [finishLine],
+          obstacles: [],
+          models: [],
+        },
+      })
+      .expect(201);
+
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({
+        name: "Concurrent Sprint",
+        seed: "1234123412341234",
+        raceType: "FINISH_LINE",
+        trackId: track.body.id,
+        config: {
+          rules: {
+            maxDurationSec: 20,
+            countdownSec: 0,
+            eliminationMode: "NONE",
+            finishLineRequired: true,
+          },
+        },
+      })
+      .expect(201);
+    const raceId = race.body.id as string;
+    await request(baseUrl)
+      .put(`/api/races/${raceId}/participants`)
+      .send({
+        participants: COUNTRIES.slice(0, 3).map((country, index) => ({
+          countryCode: country.code,
+          colorPrimary: `#${(0x606060 + index * 0x010101).toString(16).padStart(6, "0").slice(-6)}`,
+          colorSecondary: "#99aabb",
+          marbleSize: 0.2,
+          marbleMass: 1,
+          material: "glass" as const,
+        })),
+      })
+      .expect(200);
+
+    const [left, right] = await Promise.all([
+      request(baseUrl).post(`/api/races/${raceId}/simulate`).send({}).expect(201),
+      request(baseUrl).post(`/api/races/${raceId}/simulate`).send({}).expect(201),
+    ]);
+    expect(left.body.id).toBe(right.body.id);
+    expect(left.body.traceChecksum).toBe(right.body.traceChecksum);
+    expect([left.body.reused, right.body.reused].filter(Boolean)).toHaveLength(1);
+
+    const runs = await request(baseUrl).get(`/api/races/${raceId}/runs`).expect(200);
+    expect(runs.body).toHaveLength(1);
+    const stored = await request(baseUrl).get(`/api/races/${raceId}`).expect(200);
+    expect(stored.body.status).toBe("COMPLETED");
+    const heats = await request(baseUrl).get(left.body.heatsUrl).expect(200);
+    expect(heats.body).toHaveLength(1);
 
     await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
   });

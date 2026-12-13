@@ -131,11 +131,35 @@ model SimulationRun {
   finishedAt        DateTime?
   createdAt         DateTime  @default(now())
 
-  race       Race        @relation(fields: [raceId], references: [id], onDelete: Cascade)
+  race       Race             @relation(fields: [raceId], references: [id], onDelete: Cascade)
   renderJobs RenderJob[]
+  heats      SimulationHeat[]
 
   @@index([raceId, createdAt])
   @@index([status])
+}
+
+/// One executed heat of a multi-round or tournament series. Single-heat modes
+/// also store their only heat here so the run history is uniform.
+model SimulationHeat {
+  id                        String   @id @default(cuid())
+  runId                     String
+  round                     Int
+  heatIndex                 Int
+  bye                       Boolean  @default(false)
+  status                    String   @default("COMPLETED")
+  participantIdsJson        String
+  advancedParticipantIdsJson String
+  startTick                 Int
+  endTick                   Int
+  countdownTicks            Int      @default(0)
+  resultJson                String
+  createdAt                 DateTime @default(now())
+
+  run SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, round, heatIndex])
+  @@index([runId])
 }
 
 model RenderJob {

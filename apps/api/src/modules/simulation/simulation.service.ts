@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
@@ -17,16 +17,42 @@ import {
   DEFAULT_SIMULATION_DT,
   RACE_SIMULATION_VERSION,
   RaceHeat,
+  buildSeriesOutcome,
+  deriveHeatSeed,
+  isSingleHeatMode,
+  multiRoundSurvivors,
+  planMultiRoundHeat,
+  planTournamentHeats,
   resolveRaceRules,
   type RaceEvent,
   type RaceParticipantIdentity,
   type RaceResult,
   type RaceRules,
+  type SeriesHeatOutcome,
 } from "@marble-studio/race-engine";
 import { createPhysicsSimulation, type SensorTouch } from "@marble-studio/physics-engine";
-import { TraceWriter, createTransforms, type TraceArtifact } from "@marble-studio/simulation-core";
+import {
+  DEFAULT_SIMULATION_VERSION_CODE,
+  SNAPSHOT_STRIDE,
+  TraceWriter,
+  createTransforms,
+  parseEvents,
+  serializeTraceEvents,
+  verifyTraceBundle,
+  type TraceArtifact,
+  type TraceEventRecord,
+} from "@marble-studio/simulation-core";
 import type { RaceSimulate } from "@marble-studio/shared-types";
 import { PrismaService } from "../../prisma/prisma.service.js";
+
+/**
+ * Series modes keep every roster slot in one trace, so the trace width grows
+ * with the roster. 32 participants keep a worst-case series well inside the
+ * memory budget of the trace writer, which buffers snapshots before hashing.
+ */
+const MAX_SERIES_PARTICIPANTS = 32;
+/** Fully hidden marbles sit far below the track in snapshots without a heat. */
+const HIDDEN_MARBLE_Y = -1000;
 
 interface ParticipantRow {
   id: string;
@@ -46,8 +72,10 @@ interface RaceRow {
   trackId: string | null;
   name: string;
   raceType: string;
+  status: string;
   seed: string;
   configJson: string;
+  createdAt: Date;
 }
 
 interface TrackRow {
@@ -90,18 +118,17 @@ export interface StoredRunResult extends RaceResult {
   configHash: string;
   fixedTimestep: number;
   trace: {
+    /** Combined checksum over the .mst file and the event sidecar. */
     checksum: string;
+    /** Combined bundle size in bytes. */
     bytes: number;
     frameCount: number;
+    snapshotCount: number;
+    metadataBytes: number;
+    footerChecksum: string;
     dtSeconds: number;
   };
   eventCount: number;
-}
-
-interface HeatExecution {
-  trace: TraceArtifact;
-  events: RunEventRecord[];
-  result: RaceResult;
 }
 
 interface ResolvedRunInput {
@@ -113,6 +140,24 @@ interface ResolvedRunInput {
   gravity: number | undefined;
   identities: RaceParticipantIdentity[];
   configHash: string;
+}
+
+/** One executed heat before advancement is attached. */
+interface ExecutedHeat {
+  round: number;
+  heat: number;
+  bye: boolean;
+  participants: RaceParticipantIdentity[];
+  result: RaceResult;
+  startTick: number;
+  endTick: number;
+}
+
+interface SeriesExecution {
+  result: RaceResult;
+  trace: TraceArtifact;
+  events: TraceEventRecord[];
+  heats: SeriesHeatOutcome[];
 }
 
 function parseJsonObject(value: string): Record<string, unknown> {
@@ -136,14 +181,71 @@ function errorMessage(error: unknown): string {
   return message.slice(0, 2000);
 }
 
+/** Maps any stored seed string to the unsigned 64-bit value in the trace header. */
+function seedToBigInt(seed: string): bigint {
+  const trimmed = seed.trim();
+  if (/^[0-9a-fA-F]{1,16}$/.test(trimmed)) {
+    return BigInt(`0x${trimmed}`);
+  }
+  if (/^[0-9]+$/.test(trimmed)) {
+    return BigInt(trimmed) & 0xffffffffffffffffn;
+  }
+  // FNV-1a keeps unusual seed strings deterministic instead of failing.
+  let hash = 0xcbf29ce484222325n;
+  for (const char of trimmed) {
+    hash ^= BigInt(char.codePointAt(0) ?? 0);
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return hash;
+}
+
+function parseJsonArray(value: string): unknown[] {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 @Injectable()
 export class SimulationService {
+  private readonly raceLocks = new Map<string, Promise<void>>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
   ) {}
 
   async simulate(raceId: string, input: RaceSimulate) {
+    return this.withRaceLock(raceId, () => this.simulateLocked(raceId, input));
+  }
+
+  /**
+   * Serializes every simulation request for one race. A second request waits
+   * for the first to finish and then reuses its completed run, so concurrent
+   * clients can never create overlapping RUNNING rows or partial traces.
+   */
+  private async withRaceLock<T>(raceId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.raceLocks.get(raceId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate);
+    this.raceLocks.set(raceId, tail);
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.raceLocks.get(raceId) === tail) {
+        this.raceLocks.delete(raceId);
+      }
+    }
+  }
+
+  private async simulateLocked(raceId: string, input: RaceSimulate) {
     const race = (await this.prisma.race.findUnique({
       where: { id: raceId },
       include: { participants: { orderBy: { seedIndex: "asc" } } },
@@ -161,6 +263,16 @@ export class SimulationService {
 
     const track = await this.resolveTrack(race, input.trackId ?? null);
     const resolved = await this.resolveRunInput(race, race.participants, track);
+    if (
+      !isSingleHeatMode(resolved.rules.mode) &&
+      resolved.participants.length > MAX_SERIES_PARTICIPANTS
+    ) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: "Bad Request",
+        message: `${resolved.rules.mode} supports at most ${MAX_SERIES_PARTICIPANTS} participants so the series trace stays addressable`,
+      });
+    }
 
     if (!input.force) {
       const reusable = (await this.prisma.simulationRun.findFirst({
@@ -173,7 +285,10 @@ export class SimulationService {
         },
         orderBy: { finishedAt: "desc" },
       })) as RunRow | null;
-      if (reusable?.tracePath && (await this.fileExists(reusable.tracePath))) {
+      if (reusable && (await this.verifyStoredBundle(reusable))) {
+        if (race.status !== "COMPLETED") {
+          await this.prisma.race.update({ where: { id: raceId }, data: { status: "COMPLETED" } });
+        }
         return this.presentRun(reusable, true, resolved.track);
       }
     }
@@ -194,20 +309,17 @@ export class SimulationService {
       where: { id: run.id },
       data: { status: "RUNNING", startedAt },
     });
+    await this.prisma.race.update({ where: { id: raceId }, data: { status: "SIMULATING" } });
 
+    // Content-derived identity keeps forced reruns byte-identical: the mutable
+    // database row id never enters the trace metadata.
+    const traceId = `trace_${resolved.configHash.slice(0, 32)}`;
     const traceRelative = this.runRelativePath(race.projectId, run.id, "mst");
     const eventsRelative = this.runRelativePath(race.projectId, run.id, "events.jsonl");
     try {
-      const execution = await this.executeHeat(resolved);
-      const eventsDocument = execution.events.map((event) => JSON.stringify(event)).join("\n");
-      await mkdir(path.dirname(this.absolutePath(traceRelative)), { recursive: true });
-      await writeFile(this.absolutePath(traceRelative), execution.trace.bytes);
-      await writeFile(
-        this.absolutePath(eventsRelative),
-        eventsDocument.length > 0 ? `${eventsDocument}\n` : "",
-      );
-
-      await this.persistStandings(execution.result);
+      const execution = await this.executeSeries(resolved, traceId);
+      await this.writeAtomic(traceRelative, execution.trace.bytes);
+      await this.writeAtomic(eventsRelative, execution.trace.eventsBytes);
 
       const stored: StoredRunResult = {
         ...execution.result,
@@ -217,33 +329,54 @@ export class SimulationService {
         fixedTimestep: DEFAULT_SIMULATION_DT,
         trace: {
           checksum: execution.trace.checksum,
-          bytes: execution.trace.bytes.byteLength,
+          bytes: execution.trace.traceBytes,
           frameCount: execution.trace.frameCount,
-          dtSeconds: execution.trace.dtSeconds,
+          snapshotCount: execution.trace.snapshotCount,
+          metadataBytes: execution.trace.metadataBytes,
+          footerChecksum: execution.trace.footerChecksum,
+          dtSeconds: DEFAULT_SIMULATION_DT,
         },
         eventCount: execution.events.length,
       };
 
       const finishedAt = new Date();
-      const completed = (await this.prisma.simulationRun.update({
-        where: { id: run.id },
-        data: {
-          status: "COMPLETED",
-          frameCount: execution.trace.frameCount,
-          durationTicks: execution.trace.durationTicks,
-          tracePath: traceRelative,
-          eventsPath: eventsRelative,
-          traceBytes: execution.trace.bytes.byteLength,
-          traceChecksum: execution.trace.checksum,
-          resultJson: canonicalize(stored),
-          finishedAt,
-        },
+      const completed = (await this.prisma.$transaction(async (tx) => {
+        await this.persistStandings(tx, execution.result);
+        await this.persistHeats(tx, run.id, execution.heats);
+        return (await tx.simulationRun.update({
+          where: { id: run.id },
+          data: {
+            status: "COMPLETED",
+            frameCount: execution.trace.frameCount,
+            durationTicks: execution.trace.durationTicks,
+            tracePath: traceRelative,
+            eventsPath: eventsRelative,
+            traceBytes: execution.trace.traceBytes,
+            traceChecksum: execution.trace.checksum,
+            resultJson: canonicalize(stored),
+            finishedAt,
+          },
+        })) as RunRow;
       })) as RunRow;
+      await this.prisma.race.update({ where: { id: raceId }, data: { status: "COMPLETED" } });
 
       return this.presentRun(completed, false, resolved.track);
     } catch (error) {
-      await unlink(this.absolutePath(traceRelative)).catch(() => undefined);
-      await unlink(this.absolutePath(eventsRelative)).catch(() => undefined);
+      // Trace paths are content-derived, so a forced rerun shares them with
+      // earlier completed runs. Only remove the files when no completed run
+      // still references them; a failed attempt must not break a verified bundle.
+      const sharedWithCompleted = await this.prisma.simulationRun
+        .count({
+          where: {
+            status: "COMPLETED",
+            OR: [{ tracePath: traceRelative }, { eventsPath: eventsRelative }],
+          },
+        })
+        .catch(() => 1);
+      if (sharedWithCompleted === 0) {
+        await unlink(this.absolutePath(traceRelative)).catch(() => undefined);
+        await unlink(this.absolutePath(eventsRelative)).catch(() => undefined);
+      }
       await this.prisma.simulationRun
         .update({
           where: { id: run.id },
@@ -254,6 +387,9 @@ export class SimulationService {
           },
         })
         .catch(() => undefined);
+      await this.prisma.race
+        .update({ where: { id: raceId }, data: { status: "READY" } })
+        .catch(() => undefined);
       throw error;
     }
   }
@@ -261,7 +397,7 @@ export class SimulationService {
   async listRuns(raceId: string) {
     const race = await this.prisma.race.findUnique({
       where: { id: raceId },
-      select: { id: true, projectId: true },
+      select: { id: true },
     });
     if (!race) {
       throw new NotFoundException(`Race ${raceId} was not found`);
@@ -278,10 +414,12 @@ export class SimulationService {
       where: { id },
       include: {
         race: { select: { id: true, name: true, projectId: true, trackId: true } },
+        heats: { orderBy: [{ round: "asc" }, { heatIndex: "asc" }] },
       },
     })) as
       | (RunRow & {
           race: { id: string; name: string; projectId: string; trackId: string | null };
+          heats: HeatRow[];
         })
       | null;
     if (!run) {
@@ -290,14 +428,30 @@ export class SimulationService {
     return {
       ...this.presentRun(run, false, null),
       race: run.race,
+      heats: run.heats.map((heat) => this.presentHeat(heat)),
     };
+  }
+
+  async listHeats(runId: string) {
+    const run = await this.prisma.simulationRun.findUnique({
+      where: { id: runId },
+      select: { id: true },
+    });
+    if (!run) {
+      throw new NotFoundException(`Simulation run ${runId} was not found`);
+    }
+    const heats = await this.prisma.simulationHeat.findMany({
+      where: { runId },
+      orderBy: [{ round: "asc" }, { heatIndex: "asc" }],
+    });
+    return heats.map((heat) => this.presentHeat(heat as HeatRow));
   }
 
   async resolveTrace(id: string) {
     const run = (await this.prisma.simulationRun.findUnique({
       where: { id },
-      select: { id: true, tracePath: true, traceBytes: true, traceChecksum: true },
-    })) as Pick<RunRow, "id" | "tracePath" | "traceBytes" | "traceChecksum"> | null;
+      select: { id: true, tracePath: true, traceChecksum: true },
+    })) as Pick<RunRow, "id" | "tracePath" | "traceChecksum"> | null;
     if (!run) {
       throw new NotFoundException(`Simulation run ${id} was not found`);
     }
@@ -308,6 +462,30 @@ export class SimulationService {
     const info = await stat(absolutePath).catch(() => null);
     if (!info?.isFile()) {
       throw new NotFoundException(`Trace for run ${id} is missing; re-simulate the race`);
+    }
+    return {
+      path: absolutePath,
+      bytes: info.size,
+      checksum: run.traceChecksum,
+      stream: () => createReadStream(absolutePath),
+    };
+  }
+
+  async resolveEventsFile(id: string) {
+    const run = (await this.prisma.simulationRun.findUnique({
+      where: { id },
+      select: { id: true, eventsPath: true, traceChecksum: true },
+    })) as Pick<RunRow, "id" | "eventsPath" | "traceChecksum"> | null;
+    if (!run) {
+      throw new NotFoundException(`Simulation run ${id} was not found`);
+    }
+    if (!run.eventsPath) {
+      throw new NotFoundException(`Simulation run ${id} has no event log`);
+    }
+    const absolutePath = this.absolutePath(run.eventsPath);
+    const info = await stat(absolutePath).catch(() => null);
+    if (!info?.isFile()) {
+      throw new NotFoundException(`Event log for run ${id} is missing; re-simulate the race`);
     }
     return {
       path: absolutePath,
@@ -329,16 +507,25 @@ export class SimulationService {
       throw new NotFoundException(`Simulation run ${id} has no event log`);
     }
     const absolutePath = this.absolutePath(run.eventsPath);
-    const contents = await readFile(absolutePath, "utf8").catch(() => null);
+    const contents = await readFile(absolutePath).catch(() => null);
     if (contents === null) {
       throw new NotFoundException(`Event log for run ${id} is missing; re-simulate the race`);
     }
-    const events = contents
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0)
-      .map((line) => JSON.parse(line) as RunEventRecord);
-    return { runId: run.id, events };
+    let events: TraceEventRecord[];
+    try {
+      events = parseEvents(contents).events;
+    } catch (error) {
+      throw new NotFoundException(
+        `Event log for run ${id} is not a valid MST1 sidecar; re-simulate the race (${errorMessage(error)})`,
+      );
+    }
+    return {
+      runId: run.id,
+      events: events.map((event) => ({
+        ...event,
+        seconds: Number((event.tick * DEFAULT_SIMULATION_DT).toFixed(6)),
+      })) as RunEventRecord[],
+    };
   }
 
   private async resolveTrack(race: RaceRow, requestedTrackId: string | null): Promise<TrackRow> {
@@ -460,87 +647,452 @@ export class SimulationService {
     };
   }
 
-  private async executeHeat(input: ResolvedRunInput): Promise<HeatExecution> {
-    const physics = await createPhysicsSimulation({
-      seed: input.race.seed,
-      marbleCount: input.participants.length,
-      track: input.trackConfig,
-      ...(input.gravity !== undefined ? { gravity: input.gravity } : {}),
-    });
-    const heat = new RaceHeat({
-      mode: input.rules.mode,
-      rules: input.rules,
-      participants: input.identities,
-    });
+  /**
+   * Executes the whole race as a sequence of heats and writes one continuous
+   * MST1 trace. Single-heat modes run one heat with the base seed; series modes
+   * run every round, deriving a deterministic seed per heat and advancing a
+   * fixed, documented set of qualifiers.
+   */
+  private async executeSeries(input: ResolvedRunInput, traceId: string): Promise<SeriesExecution> {
+    const roster = input.identities;
+    const slotByParticipantId = new Map(
+      roster.map((participant, slot) => [participant.participantId, slot]),
+    );
+    const rosterIndexById = new Map(
+      roster.map((participant, index) => [participant.participantId, index]),
+    );
+    const baseSeed = seedToBigInt(input.race.seed);
+    const seriesMode = !isSingleHeatMode(input.rules.mode);
+
     const writer = new TraceWriter({
-      marbleCount: input.participants.length,
-      dtSeconds: DEFAULT_SIMULATION_DT,
+      marbleCount: roster.length,
+      seed: baseSeed,
+      raceId: input.race.id,
+      runId: traceId,
+      createdAt: input.race.createdAt.toISOString(),
+      participants: roster.map((participant, slot) => ({
+        slot,
+        participantId: participant.participantId,
+        seedIndex: participant.seedIndex,
+        countryCode: participant.countryCode,
+      })),
+      simulationVersion: RACE_SIMULATION_VERSION,
+      simulationVersionCode: DEFAULT_SIMULATION_VERSION_CODE,
     });
-    const events: RunEventRecord[] = [];
-    const record = (entries: readonly RaceEvent[]): void => {
-      for (const event of entries) {
+
+    const events: TraceEventRecord[] = [];
+    const runHeat = async (
+      round: number,
+      heatIndex: number,
+      indexes: readonly number[],
+      bye: boolean,
+    ): Promise<ExecutedHeat> => {
+      const startTick = writer.snapshotCount;
+      const heatIdentities = indexes
+        .map((index) => roster[index]!)
+        .sort((a, b) => a.seedIndex - b.seedIndex);
+      const slots = heatIdentities.map((participant) => {
+        const slot = slotByParticipantId.get(participant.participantId);
+        if (slot === undefined) {
+          throw new Error(`Participant ${participant.participantId} is not in the roster`);
+        }
+        return slot;
+      });
+
+      if (seriesMode) {
         events.push({
-          seconds: Number((event.tick * DEFAULT_SIMULATION_DT).toFixed(6)),
-          ...event,
+          tick: startTick,
+          type: "series.heat",
+          round,
+          data: {
+            round,
+            heat: heatIndex,
+            bye,
+            participantIds: heatIdentities.map((participant) => participant.participantId),
+          },
         });
+      }
+
+      const seed = seriesMode ? deriveHeatSeed(baseSeed, round, heatIndex) : input.race.seed;
+      const physics = await createPhysicsSimulation({
+        seed,
+        marbleCount: heatIdentities.length,
+        track: input.trackConfig,
+        ...(input.gravity !== undefined ? { gravity: input.gravity } : {}),
+      });
+      const heat = new RaceHeat({
+        mode: input.rules.mode,
+        rules: input.rules,
+        participants: heatIdentities,
+      });
+      const local = createTransforms(heatIdentities.length);
+      const globalTransforms = createTransforms(roster.length);
+      const disabled = new Set<number>();
+      const maxTicks = Math.max(1, Math.round(input.rules.maxDurationSec / DEFAULT_SIMULATION_DT));
+
+      const pushEvent = (eventTick: number, event: RaceEvent): void => {
+        const entry: TraceEventRecord = { tick: eventTick, type: event.type };
+        if (event.participantId !== undefined) {
+          entry.participantId = event.participantId;
+        }
+        if (event.seedIndex !== undefined) {
+          entry.seedIndex = event.seedIndex;
+        }
+        if (seriesMode) {
+          entry.round = round;
+        }
+        const data = event.data ? { ...event.data } : undefined;
+        if (data && seriesMode) {
+          data["heat"] = heatIndex;
+        }
+        if (data) {
+          entry.data = data;
+        }
+        events.push(entry);
+      };
+
+      const writeSnapshot = (localTick: number): void => {
+        for (let slot = 0; slot < roster.length; slot += 1) {
+          const offset = slot * SNAPSHOT_STRIDE;
+          globalTransforms[offset] = 0;
+          globalTransforms[offset + 1] = HIDDEN_MARBLE_Y;
+          globalTransforms[offset + 2] = 0;
+          globalTransforms[offset + 3] = 0;
+          globalTransforms[offset + 4] = 0;
+          globalTransforms[offset + 5] = 0;
+          globalTransforms[offset + 6] = 1;
+        }
+        for (let localIndex = 0; localIndex < heatIdentities.length; localIndex += 1) {
+          const localOffset = localIndex * SNAPSHOT_STRIDE;
+          const globalOffset = slots[localIndex]! * SNAPSHOT_STRIDE;
+          for (let component = 0; component < SNAPSHOT_STRIDE; component += 1) {
+            globalTransforms[globalOffset + component] = local[localOffset + component]!;
+          }
+        }
+        writer.addSnapshot(startTick + localTick, globalTransforms);
+      };
+
+      try {
+        physics.writeTransforms(local);
+        heat.prime(local);
+        writeSnapshot(0);
+        for (const event of heat.initialEvents()) {
+          pushEvent(startTick + event.tick, event);
+        }
+        // Countdown snapshots repeat the spawn pose: physics and race rules are
+        // gated, so no marble can move, finish or fall before race.start.
+        for (let countdownTick = 1; countdownTick <= heat.countdownTicks; countdownTick += 1) {
+          writeSnapshot(countdownTick);
+        }
+
+        let localTick = heat.countdownTicks;
+        while (!heat.completed) {
+          localTick += 1;
+          if (localTick > heat.countdownTicks + maxTicks + 2) {
+            throw new Error("Race exceeded its tick cap without completing");
+          }
+          physics.step(DEFAULT_SIMULATION_DT);
+          physics.writeTransforms(local);
+          const touches: SensorTouch[] = physics.drainSensorTouches();
+          const heatEvents = heat.update({ tick: localTick, transforms: local, touches });
+          for (const event of heatEvents) {
+            pushEvent(startTick + event.tick, event);
+          }
+          for (const index of heat.disabledIndices) {
+            if (!disabled.has(index)) {
+              physics.setMarbleEnabled(index, false);
+              disabled.add(index);
+            }
+          }
+          writeSnapshot(localTick);
+        }
+
+        const result = heat.result();
+        const endTick = startTick + result.frameCount - 1;
+        if (seriesMode) {
+          const winnerIndex = result.winner
+            ? (rosterIndexById.get(result.winner.participantId) ?? null)
+            : null;
+          const advanced = winnerIndex === null ? [] : [roster[winnerIndex]!.participantId];
+          events.push({
+            tick: endTick,
+            type: "series.heat.end",
+            round,
+            data: {
+              round,
+              heat: heatIndex,
+              bye,
+              winnerId: result.winner?.participantId ?? null,
+              advancedParticipantIds: advanced,
+            },
+          });
+        }
+        return {
+          round,
+          heat: heatIndex,
+          bye,
+          participants: heatIdentities,
+          result,
+          startTick,
+          endTick,
+        };
+      } finally {
+        physics.dispose();
       }
     };
 
-    const transforms = createTransforms(input.participants.length);
-    const disabled = new Set<number>();
-    try {
-      record(heat.initialEvents());
-      physics.writeTransforms(transforms);
-      writer.addFrame(transforms);
+    const placementIndexes = (result: RaceResult): number[] => {
+      return result.standings.map((standing) => {
+        const index = rosterIndexById.get(standing.participantId);
+        if (index === undefined) {
+          throw new Error(`Standing for ${standing.participantId} is not in the roster`);
+        }
+        return index;
+      });
+    };
 
-      const maxTicks = Math.max(1, Math.round(input.rules.maxDurationSec / DEFAULT_SIMULATION_DT));
-      let tick = 0;
-      while (!heat.completed) {
-        tick += 1;
-        if (tick > maxTicks + 1) {
-          throw new Error("Race exceeded its tick cap without completing");
+    const toOutcome = (executed: ExecutedHeat, advanced: readonly number[]): SeriesHeatOutcome => ({
+      round: executed.round,
+      heat: executed.heat,
+      bye: executed.bye,
+      participants: executed.participants,
+      result: executed.result,
+      startTick: executed.startTick,
+      endTick: executed.endTick,
+      advancedParticipantIds: advanced.map((index) => roster[index]!.participantId),
+    });
+
+    const heats: SeriesHeatOutcome[] = [];
+    const indexes = roster.map((_, index) => index);
+
+    if (!seriesMode) {
+      const executed = await runHeat(1, 0, indexes, false);
+      const advanced = executed.result.winner
+        ? [rosterIndexById.get(executed.result.winner.participantId)!]
+        : [];
+      heats.push(toOutcome(executed, advanced));
+    } else if (input.rules.mode === "MULTI_ROUND") {
+      let survivors = indexes;
+      let round = 1;
+      while (round <= input.rules.rounds && survivors.length > 1) {
+        const plan = planMultiRoundHeat(survivors, round);
+        const executed = await runHeat(plan.round, plan.heat, plan.participantIndices, false);
+        const placement = placementIndexes(executed.result);
+        const isFinalRound = round >= input.rules.rounds;
+        const advanced = isFinalRound
+          ? executed.result.winner
+            ? [placement[0]!]
+            : []
+          : executed.result.winner
+            ? multiRoundSurvivors(placement)
+            : [];
+        heats.push(toOutcome(executed, advanced));
+        if (isFinalRound || executed.result.winner === null) {
+          break;
         }
-        physics.step(DEFAULT_SIMULATION_DT);
-        physics.writeTransforms(transforms);
-        const touches: SensorTouch[] = physics.drainSensorTouches();
-        record(
-          heat.update({
-            tick,
-            transforms,
-            touches,
-          }),
-        );
-        for (const index of heat.disabledIndices) {
-          if (!disabled.has(index)) {
-            physics.setMarbleEnabled(index, false);
-            disabled.add(index);
-          }
+        if (advanced.length === 0) {
+          break;
         }
-        writer.addFrame(transforms);
+        survivors = advanced;
+        round += 1;
       }
+    } else if (input.rules.mode === "TOURNAMENT") {
+      let survivors = indexes;
+      let round = 1;
+      const roundLimit = roster.length + 4;
+      while (survivors.length > 1) {
+        if (round > roundLimit) {
+          throw new Error("Tournament failed to converge on a champion");
+        }
+        const plans = planTournamentHeats(survivors, round, {
+          heatSize: input.rules.tournamentHeatSize,
+          advancePerHeat: 1,
+        }).sort((a, b) => a.heat - b.heat);
+        const seen = new Set<number>();
+        const next: number[] = [];
+        for (const plan of plans) {
+          for (const index of plan.participantIndices) {
+            if (seen.has(index)) {
+              throw new Error("A tournament round assigned a participant twice");
+            }
+            seen.add(index);
+          }
+          const bye = plan.participantIndices.length === 1;
+          const executed = await runHeat(round, plan.heat, plan.participantIndices, bye);
+          const placement = placementIndexes(executed.result);
+          const winnerIndex = placement[0];
+          if (winnerIndex === undefined) {
+            throw new Error(`Tournament heat ${round}.${plan.heat} produced no placement`);
+          }
+          if (next.includes(winnerIndex)) {
+            throw new Error("A tournament round advanced the same participant twice");
+          }
+          next.push(winnerIndex);
+          heats.push(toOutcome(executed, [winnerIndex]));
+        }
+        if (next.length >= survivors.length) {
+          throw new Error("A tournament round eliminated no participant");
+        }
+        survivors = next;
+        round += 1;
+      }
+    } else {
+      throw new BadRequestException(
+        `Race mode ${input.rules.mode} does not support series execution`,
+      );
+    }
 
-      const result = heat.result();
-      const trace = await writer.finish();
-      return { trace, events, result };
-    } finally {
-      physics.dispose();
+    if (heats.length === 0) {
+      throw new Error("The race produced no heats");
+    }
+
+    let result: RaceResult;
+    if (!seriesMode) {
+      result = heats[0]!.result;
+    } else {
+      const outcome = buildSeriesOutcome(roster, heats);
+      const finalHeat = heats[heats.length - 1]!;
+      const firstHeat = heats[0]!;
+      const activeCount = outcome.standings.filter(
+        (standing) => standing.status === "SURVIVED",
+      ).length;
+      const eliminatedCount = outcome.standings.filter(
+        (standing) => standing.status === "ELIMINATED",
+      ).length;
+      const finishedCount = outcome.standings.filter(
+        (standing) => standing.status === "FINISHED",
+      ).length;
+      events.push({
+        tick: finalHeat.endTick,
+        type: "series.end",
+        data: {
+          championId: outcome.champion?.participantId ?? null,
+          roundsExecuted: outcome.summary.roundsExecuted,
+          heatCount: outcome.summary.heatCount,
+        },
+      });
+      result = {
+        mode: input.rules.mode,
+        completed: true,
+        completionReason: finalHeat.result.completionReason,
+        durationTicks: 0,
+        durationSeconds: 0,
+        countdownSeconds: input.rules.countdownSec,
+        countdownTicks: firstHeat.result.countdownTicks,
+        raceStartTick: firstHeat.result.raceStartTick,
+        maxDurationSec: input.rules.maxDurationSec,
+        frameCount: 0,
+        winner: outcome.champion,
+        standings: outcome.standings,
+        activeCount,
+        eliminatedCount,
+        finishedCount,
+        series: outcome.summary,
+      };
+    }
+
+    const eventsBytes = serializeTraceEvents(
+      { runId: traceId, simulationVersion: RACE_SIMULATION_VERSION },
+      events,
+    );
+    const trace = await writer.finish({ eventsBytes, eventCount: events.length });
+    if (!seriesMode) {
+      result = {
+        ...result,
+        durationTicks: trace.durationTicks,
+        durationSeconds: trace.durationSeconds,
+        frameCount: trace.frameCount,
+      };
+    } else {
+      result = {
+        ...result,
+        durationTicks: trace.durationTicks,
+        durationSeconds: trace.durationSeconds,
+        frameCount: trace.frameCount,
+      };
+    }
+
+    return { result, trace, events, heats };
+  }
+
+  private async persistStandings(
+    prisma: Pick<PrismaService, "raceParticipant">,
+    result: RaceResult,
+  ): Promise<void> {
+    const winnerId = result.winner?.participantId ?? null;
+    for (const standing of result.standings) {
+      await prisma.raceParticipant.update({
+        where: { id: standing.participantId },
+        data: {
+          placement: standing.placement,
+          eliminatedTick: standing.eliminatedTick,
+          isWinner: standing.participantId === winnerId,
+        },
+      });
     }
   }
 
-  private async persistStandings(result: RaceResult): Promise<void> {
-    const winnerId = result.winner?.participantId ?? null;
-    await this.prisma.$transaction(
-      result.standings.map((standing) =>
-        this.prisma.raceParticipant.update({
-          where: { id: standing.participantId },
-          data: {
-            placement: standing.placement,
-            eliminatedTick: standing.eliminatedTick,
-            isWinner: standing.participantId === winnerId,
-          },
-        }),
-      ),
-    );
+  private async persistHeats(
+    prisma: Pick<PrismaService, "simulationHeat">,
+    runId: string,
+    heats: readonly SeriesHeatOutcome[],
+  ): Promise<void> {
+    for (const heat of heats) {
+      await prisma.simulationHeat.create({
+        data: {
+          runId,
+          round: heat.round,
+          heatIndex: heat.heat,
+          bye: heat.bye,
+          status: "COMPLETED",
+          participantIdsJson: canonicalize(
+            heat.participants.map((participant) => participant.participantId),
+          ),
+          advancedParticipantIdsJson: canonicalize([...heat.advancedParticipantIds]),
+          startTick: heat.startTick,
+          endTick: heat.endTick,
+          countdownTicks: heat.result.countdownTicks,
+          resultJson: canonicalize(heat.result),
+        },
+      });
+    }
+  }
+
+  private async verifyStoredBundle(run: RunRow): Promise<boolean> {
+    if (!run.tracePath || !run.eventsPath || !run.traceChecksum) {
+      return false;
+    }
+    try {
+      const [mst, events] = await Promise.all([
+        readFile(this.absolutePath(run.tracePath)),
+        readFile(this.absolutePath(run.eventsPath)),
+      ]);
+      await verifyTraceBundle(mst, events, {
+        checksum: run.traceChecksum,
+        ...(run.traceBytes !== null ? { traceBytes: run.traceBytes } : {}),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private presentHeat(heat: HeatRow) {
+    return {
+      id: heat.id,
+      runId: heat.runId,
+      round: heat.round,
+      heat: heat.heatIndex,
+      bye: heat.bye,
+      status: heat.status,
+      participantIds: parseJsonArray(heat.participantIdsJson),
+      advancedParticipantIds: parseJsonArray(heat.advancedParticipantIdsJson),
+      startTick: heat.startTick,
+      endTick: heat.endTick,
+      countdownTicks: heat.countdownTicks,
+      result: JSON.parse(heat.resultJson) as RaceResult,
+      createdAt: heat.createdAt,
+    };
   }
 
   private presentRun(run: RunRow, reused: boolean, track: TrackRow | null) {
@@ -562,6 +1114,8 @@ export class SimulationService {
       finishedAt: run.finishedAt,
       traceUrl: `/api/runs/${run.id}/trace`,
       eventsUrl: `/api/runs/${run.id}/events`,
+      eventsFileUrl: `/api/runs/${run.id}/events/raw`,
+      heatsUrl: `/api/runs/${run.id}/heats`,
       track: track ? { id: track.id, name: track.name, configHash: track.configHash } : null,
       result: run.resultJson ? (JSON.parse(run.resultJson) as StoredRunResult) : null,
       reused,
@@ -585,8 +1139,33 @@ export class SimulationService {
     return target;
   }
 
-  private async fileExists(relativePath: string): Promise<boolean> {
-    const info = await stat(this.absolutePath(relativePath)).catch(() => null);
-    return info?.isFile() ?? false;
+  /** Writes a file beside its destination, then renames it into place. */
+  private async writeAtomic(relativePath: string, data: Uint8Array): Promise<void> {
+    const target = this.absolutePath(relativePath);
+    await mkdir(path.dirname(target), { recursive: true });
+    const temp = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    try {
+      await writeFile(temp, data);
+      await rename(temp, target);
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
+}
+
+interface HeatRow {
+  id: string;
+  runId: string;
+  round: number;
+  heatIndex: number;
+  bye: boolean;
+  status: string;
+  participantIdsJson: string;
+  advancedParticipantIdsJson: string;
+  startTick: number;
+  endTick: number;
+  countdownTicks: number;
+  resultJson: string;
+  createdAt: Date;
 }

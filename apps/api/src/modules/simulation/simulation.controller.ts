@@ -31,6 +31,29 @@ export class SimulationController {
     return this.simulation.getEvents(id);
   }
 
+  /**
+   * Raw MST1 event sidecar. The replay screen downloads this alongside the
+   * `.mst` bytes to verify the combined checksum (docs/08 §8.5.6).
+   */
+  @Get("runs/:id/events/raw")
+  async downloadEvents(
+    @Param("id", new ZodValidationPipe(IdSchema)) id: string,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<StreamableFile> {
+    const events = await this.simulation.resolveEventsFile(id);
+    response.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+    response.setHeader("Content-Length", String(events.bytes));
+    if (events.checksum) {
+      response.setHeader("X-Trace-Checksum", events.checksum);
+    }
+    return new StreamableFile(events.stream());
+  }
+
+  @Get("runs/:id/heats")
+  listHeats(@Param("id", new ZodValidationPipe(IdSchema)) id: string) {
+    return this.simulation.listHeats(id);
+  }
+
   @Get("runs/:id/trace")
   async downloadTrace(
     @Param("id", new ZodValidationPipe(IdSchema)) id: string,
