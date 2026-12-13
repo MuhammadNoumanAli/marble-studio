@@ -55,9 +55,11 @@ function makeHeat(
   participants: RaceParticipantIdentity[],
   overrides?: Parameters<typeof resolveRaceRules>[1],
 ): RaceHeat {
+  // Most rule tests exercise the racing ticks directly; countdown has its own
+  // tests and the default rules keep the production three-second gate.
   return new RaceHeat({
     mode,
-    rules: resolveRaceRules(mode, overrides),
+    rules: resolveRaceRules(mode, { countdownSec: 0, ...overrides }),
     participants,
   });
 }
@@ -66,13 +68,22 @@ describe("RaceHeat construction", () => {
   it("emits countdown and start once and sorts participants by seedIndex", () => {
     const heat = new RaceHeat({
       mode: "LAST_STANDING",
-      rules: resolveRaceRules("LAST_STANDING"),
+      rules: resolveRaceRules("LAST_STANDING", { countdownSec: 0 }),
       participants: [participant(2), participant(0), participant(1)],
     });
     expect(heat.participants.map((entry) => entry.seedIndex)).toEqual([0, 1, 2]);
     const events = heat.initialEvents();
     expect(types(events)).toEqual(["race.countdown", "race.start"]);
+    expect(events.map((event) => event.tick)).toEqual([0, 0]);
     expect(heat.initialEvents()).toEqual([]);
+  });
+
+  it("places the start event at the end of a three-second countdown", () => {
+    const heat = makeHeat("FINISH_LINE", roster(2), { countdownSec: 3 });
+    expect(heat.countdownTicks).toBe(180);
+    const events = heat.initialEvents();
+    expect(types(events)).toEqual(["race.countdown", "race.start"]);
+    expect(events.map((event) => event.tick)).toEqual([0, 180]);
   });
 
   it("rejects duplicate seeds, duplicate ids and empty rosters", () => {
@@ -105,6 +116,70 @@ describe("RaceHeat construction", () => {
     const heat = makeHeat("LAST_STANDING", roster(2));
     expect(() => heat.update({ tick: 0, transforms: transforms(2) })).toThrow(/must advance/);
     expect(() => heat.update({ tick: 1, transforms: transforms(1) })).toThrow(/cover every/);
+  });
+});
+
+describe("countdown gating", () => {
+  it("ignores finishes, falls and sensors until the countdown elapses", () => {
+    const heat = makeHeat("FINISH_LINE", roster(2), {
+      countdownSec: 3,
+      maxDurationSec: 10,
+    });
+    heat.prime(transforms(2));
+    heat.initialEvents();
+    for (let tick = 1; tick <= 180; tick += 1) {
+      const events = heat.update({
+        tick,
+        transforms: transforms(2, [-50, -50]),
+        touches: touches(["finish", "finish-line", 0], ["elimination", "hole-1", 1]),
+      });
+      expect(events).toEqual([]);
+      expect(heat.completed).toBe(false);
+    }
+    expect(heat.finishCount).toBe(0);
+    expect(heat.eliminationCount).toBe(0);
+    expect(heat.racing).toBe(false);
+
+    const started = heat.update({
+      tick: 181,
+      transforms: transforms(2),
+      touches: touches(["finish", "finish-line", 0]),
+    });
+    expect(started.map((event) => event.type)).toEqual(["finish"]);
+    expect(started[0]?.tick).toBe(181);
+    expect(heat.finishCount).toBe(1);
+  });
+
+  it("starts racing on tick 1 with a zero-second countdown", () => {
+    const heat = makeHeat("FINISH_LINE", roster(2), { countdownSec: 0 });
+    heat.prime(transforms(2));
+    expect(heat.initialEvents().map((event) => event.tick)).toEqual([0, 0]);
+    const events = heat.update({
+      tick: 1,
+      transforms: transforms(2),
+      touches: touches(["finish", "finish-line", 0]),
+    });
+    expect(events.filter((event) => event.type === "finish")).toHaveLength(1);
+  });
+
+  it("counts the time limit from race start, not from countdown start", () => {
+    const heat = makeHeat("SURVIVAL", roster(2), {
+      countdownSec: 3,
+      maxDurationSec: 5,
+      eliminationMode: "NONE",
+    });
+    heat.prime(transforms(2));
+    heat.initialEvents();
+    for (let tick = 1; tick <= 478; tick += 1) {
+      heat.update({ tick, transforms: transforms(2) });
+      expect(heat.completed).toBe(false);
+    }
+    heat.update({ tick: 479, transforms: transforms(2) });
+    expect(heat.completed).toBe(true);
+    const result = heat.result();
+    expect(result.completionReason).toBe("TIME_LIMIT");
+    expect(result.frameCount).toBe(480);
+    expect(result.durationSeconds).toBeCloseTo(8, 6);
   });
 });
 
@@ -235,6 +310,33 @@ describe("finish-line detection", () => {
     expect(types(ending)).toContain("race.end");
   });
 
+  it("awards a finish-line timeout to the greatest progress, not to seed 0", () => {
+    const heat = makeHeat("FINISH_LINE", roster(4), {
+      maxDurationSec: 5,
+      eliminationMode: "NONE",
+      finishLineRequired: true,
+    });
+    const spawn = transforms(4);
+    heat.prime(spawn);
+    heat.initialEvents();
+    for (let tick = 1; tick <= 299; tick += 1) {
+      const frame = new Float32Array(spawn);
+      frame[2 * 7] = 12;
+      frame[1 * 7] = 4;
+      heat.update({ tick, transforms: frame });
+    }
+    expect(heat.completed).toBe(true);
+    const result = heat.result();
+    expect(result.completionReason).toBe("TIME_LIMIT");
+    expect(result.winner?.seedIndex).toBe(2);
+    expect(placements(result.standings)).toEqual([
+      [2, 1],
+      [1, 2],
+      [0, 3],
+      [3, 4],
+    ]);
+  });
+
   it("keeps a marble that finishes and falls in the same tick as finished", () => {
     const heat = makeHeat("FINISH_LINE", roster(2));
     heat.initialEvents();
@@ -295,11 +397,14 @@ describe("race completion", () => {
         break;
       }
     }
-    expect(heat.tick).toBe(300);
+    // 300 snapshots at 60 Hz cover [0, 5) s exactly.
+    expect(heat.tick).toBe(299);
     expect(heat.completed).toBe(true);
     const result = heat.result();
     expect(result.completionReason).toBe("TIME_LIMIT");
     expect(result.durationSeconds).toBeCloseTo(5, 6);
+    expect(result.frameCount).toBe(300);
+    expect(result.durationTicks).toBe(300);
     expect(result.winner?.seedIndex).toBe(0);
     expect(placements(result.standings)).toEqual([
       [0, 1],
@@ -347,7 +452,7 @@ describe.each<RaceType>(["LAST_STANDING", "FINISH_LINE", "MULTI_ROUND", "SURVIVA
     function completionRun(rules?: RaceRules): RaceHeat {
       const heat = new RaceHeat({
         mode,
-        rules: rules ?? resolveRaceRules(mode),
+        rules: rules ?? resolveRaceRules(mode, { countdownSec: 0 }),
         participants: roster(4),
       });
       heat.initialEvents();
@@ -393,6 +498,7 @@ describe.each<RaceType>(["LAST_STANDING", "FINISH_LINE", "MULTI_ROUND", "SURVIVA
         mode,
         rules: {
           ...resolveRaceRules(mode),
+          countdownSec: 0,
           maxDurationSec: 5,
           eliminationMode: "NONE",
           finishLineRequired: false,

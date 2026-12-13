@@ -9,6 +9,7 @@ const MODE_DEFAULTS: Readonly<Record<RaceType, RaceRules>> = {
     maxDurationSec: 600,
     countdownSec: 3,
     rounds: 1,
+    tournamentHeatSize: 8,
     finishLineRequired: false,
   },
   FINISH_LINE: {
@@ -18,6 +19,7 @@ const MODE_DEFAULTS: Readonly<Record<RaceType, RaceRules>> = {
     maxDurationSec: 600,
     countdownSec: 3,
     rounds: 1,
+    tournamentHeatSize: 8,
     finishLineRequired: true,
   },
   MULTI_ROUND: {
@@ -27,6 +29,7 @@ const MODE_DEFAULTS: Readonly<Record<RaceType, RaceRules>> = {
     maxDurationSec: 180,
     countdownSec: 3,
     rounds: 3,
+    tournamentHeatSize: 8,
     finishLineRequired: false,
   },
   SURVIVAL: {
@@ -36,6 +39,7 @@ const MODE_DEFAULTS: Readonly<Record<RaceType, RaceRules>> = {
     maxDurationSec: 300,
     countdownSec: 3,
     rounds: 1,
+    tournamentHeatSize: 8,
     finishLineRequired: false,
   },
   TOURNAMENT: {
@@ -45,6 +49,7 @@ const MODE_DEFAULTS: Readonly<Record<RaceType, RaceRules>> = {
     maxDurationSec: 180,
     countdownSec: 3,
     rounds: 3,
+    tournamentHeatSize: 8,
     finishLineRequired: false,
   },
 };
@@ -76,6 +81,9 @@ export function resolveRaceRules(mode: RaceType, overrides?: RaceRulesOverride):
   }
   if (overrides.rounds !== undefined) {
     rules.rounds = overrides.rounds;
+  }
+  if (overrides.tournamentHeatSize !== undefined) {
+    rules.tournamentHeatSize = overrides.tournamentHeatSize;
   }
   if (overrides.finishLineRequired !== undefined) {
     rules.finishLineRequired = overrides.finishLineRequired;

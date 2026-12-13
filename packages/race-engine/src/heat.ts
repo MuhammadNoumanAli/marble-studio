@@ -39,6 +39,12 @@ export class RaceHeat {
   readonly rules: RaceRules;
   readonly participants: readonly RaceParticipantIdentity[];
   readonly dtSeconds: number;
+  /**
+   * Number of fixed ticks spent counting down. Physics is not stepped and the
+   * rules ignore touches until this tick has elapsed, so no marble can finish
+   * or be eliminated before the documented race start.
+   */
+  readonly countdownTicks: number;
 
   private readonly active: boolean[];
   private readonly eliminatedTick: Array<number | null>;
@@ -47,15 +53,22 @@ export class RaceHeat {
   private readonly eliminationOrder: number[] = [];
   private readonly disabled = new Set<number>();
   private readonly events: RaceEvent[] = [];
+  private readonly spawn: Float32Array;
+  private readonly progress: number[];
   private eventCursor = 0;
   private lastTick = 0;
   private done = false;
   private completionReason: RaceCompletionReason | null = null;
   private standingsCache: RaceStanding[] | null = null;
+  private primed = false;
 
   constructor(options: RaceHeatOptions & { dtSeconds?: number }) {
     this.rules = { ...options.rules };
     this.dtSeconds = options.dtSeconds ?? DEFAULT_SIMULATION_DT;
+    this.countdownTicks = Math.max(
+      0,
+      Math.round((Math.max(0, this.rules.countdownSec) || 0) / this.dtSeconds),
+    );
     const participants = [...options.participants].sort((a, b) => a.seedIndex - b.seedIndex);
     if (participants.length === 0) {
       throw new RangeError("A race needs at least one participant");
@@ -76,14 +89,20 @@ export class RaceHeat {
     this.active = participants.map(() => true);
     this.eliminatedTick = participants.map(() => null);
     this.finishedTick = participants.map(() => null);
+    this.spawn = new Float32Array(participants.length * STRIDE);
+    this.progress = participants.map(() => 0);
 
     this.events.push({
       tick: 0,
       type: "race.countdown",
-      data: { seconds: this.rules.countdownSec, mode: this.rules.mode },
+      data: {
+        seconds: this.rules.countdownSec,
+        ticks: this.countdownTicks,
+        mode: this.rules.mode,
+      },
     });
     this.events.push({
-      tick: 0,
+      tick: this.countdownTicks,
       type: "race.start",
       data: { participantCount: participants.length, mode: this.rules.mode },
     });
@@ -99,6 +118,14 @@ export class RaceHeat {
 
   get tick(): number {
     return this.lastTick;
+  }
+
+  get raceStartTick(): number {
+    return this.countdownTicks;
+  }
+
+  get racing(): boolean {
+    return this.lastTick > this.countdownTicks;
   }
 
   get disabledIndices(): readonly number[] {
@@ -119,6 +146,21 @@ export class RaceHeat {
   }
 
   /**
+   * Records the spawn transforms used for the progress tie-break at the time
+   * limit. Call once with the tick-0 frame before the first physics step.
+   */
+  prime(transforms: Float32Array): void {
+    if (this.primed) {
+      return;
+    }
+    if (transforms.length < this.participants.length * STRIDE) {
+      throw new RangeError("Spawn transforms do not cover every participant");
+    }
+    this.spawn.set(transforms.subarray(0, this.participants.length * STRIDE));
+    this.primed = true;
+  }
+
+  /**
    * Advances the rules by one simulated tick and returns the events emitted
    * during it. Calling with a non-increasing tick is a programming error.
    */
@@ -134,6 +176,16 @@ export class RaceHeat {
     }
     this.lastTick = frame.tick;
     this.standingsCache = null;
+    if (!this.primed) {
+      this.prime(frame.transforms);
+    }
+    this.recordProgress(frame.transforms);
+
+    // Countdown ticks are part of the trace timeline, but the race rules do not
+    // run yet: sensors, falls and completion are all gated on race start.
+    if (frame.tick <= this.countdownTicks) {
+      return this.drainEvents();
+    }
 
     const finishCandidates: number[] = [];
     const eliminationCandidates = new Map<number, EliminationCandidate>();
@@ -245,15 +297,19 @@ export class RaceHeat {
     }
     const standings = this.standings();
     const winner = this.completionReason === "ELIMINATED_ALL" ? null : (standings[0] ?? null);
+    // Section 8.5.1: durationTicks = snapshotCount × snapshotInterval (q = 1).
+    const frameCount = this.lastTick + 1;
     return {
       mode: this.rules.mode,
       completed: true,
       completionReason: this.completionReason ?? "TIME_LIMIT",
-      durationTicks: this.lastTick,
-      durationSeconds: this.lastTick * this.dtSeconds,
+      durationTicks: frameCount,
+      durationSeconds: frameCount * this.dtSeconds,
       countdownSeconds: this.rules.countdownSec,
+      countdownTicks: this.countdownTicks,
+      raceStartTick: this.countdownTicks,
       maxDurationSec: this.rules.maxDurationSec,
-      frameCount: this.lastTick + 1,
+      frameCount,
       winner,
       standings,
       activeCount: this.remainingIndices().length,
@@ -273,9 +329,17 @@ export class RaceHeat {
       placements.set(index, next);
       next += 1;
     }
-    const survivors = this.remainingIndices().sort(
-      (a, b) => this.participants[a]!.seedIndex - this.participants[b]!.seedIndex,
-    );
+    const survivors = this.remainingIndices().sort((a, b) => {
+      // At the time limit, the marble that travelled furthest from its spawn
+      // wins the remaining group. Finishers already precede survivors.
+      if (this.completionReason === "TIME_LIMIT") {
+        const byProgress = this.progress[b]! - this.progress[a]!;
+        if (byProgress !== 0) {
+          return byProgress;
+        }
+      }
+      return this.participants[a]!.seedIndex - this.participants[b]!.seedIndex;
+    });
     for (const index of survivors) {
       placements.set(index, next);
       next += 1;
@@ -324,6 +388,22 @@ export class RaceHeat {
     return standings.map((entry) => ({ ...entry }));
   }
 
+  private recordProgress(transforms: Float32Array): void {
+    if (!this.primed) {
+      return;
+    }
+    for (let index = 0; index < this.participants.length; index += 1) {
+      const offset = index * STRIDE;
+      const dx = (transforms[offset] ?? 0) - this.spawn[offset]!;
+      const dy = (transforms[offset + 1] ?? 0) - this.spawn[offset + 1]!;
+      const dz = (transforms[offset + 2] ?? 0) - this.spawn[offset + 2]!;
+      const distance = dx * dx + dy * dy + dz * dz;
+      if (distance > this.progress[index]!) {
+        this.progress[index] = distance;
+      }
+    }
+  }
+
   private remainingIndices(): number[] {
     const remaining: number[] = [];
     for (let index = 0; index < this.participants.length; index += 1) {
@@ -337,7 +417,10 @@ export class RaceHeat {
   private maybeComplete(tick: number): void {
     const remaining = this.remainingIndices();
     const activeCount = this.active.filter(Boolean).length;
-    const atLimit = tick >= maxTicksFor(this.rules, this.dtSeconds);
+    const racingTicks = tick - this.countdownTicks;
+    // The trace contains the tick-0 snapshot, so a race whose last snapshot is
+    // racing tick maxTicks-1 covers exactly maxDurationSec at [0, T).
+    const atLimit = racingTicks + 1 >= maxTicksFor(this.rules, this.dtSeconds);
 
     let reason: RaceCompletionReason | null = null;
     switch (this.rules.mode) {
@@ -395,7 +478,8 @@ export class RaceHeat {
       data: {
         reason,
         mode: this.rules.mode,
-        durationTicks: tick,
+        durationTicks: tick + 1,
+        countdownTicks: this.countdownTicks,
         winnerSeedIndex: winner?.seedIndex ?? null,
         placements: standings.map((entry) => ({
           seedIndex: entry.seedIndex,

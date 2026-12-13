@@ -1,3 +1,11 @@
+import type {
+  RaceParticipantIdentity,
+  RaceResult,
+  RaceStanding,
+  SeriesHeatResult,
+  SeriesResultSummary,
+} from "./types.js";
+
 /**
  * Deterministic series planning for the two multi-heat modes.
  *
@@ -187,4 +195,194 @@ export function aggregateSeries(summaries: readonly SeriesHeatSummary[]): Series
     }
     return a.participantIndex - b.participantIndex;
   });
+}
+
+/** One executed heat, with global trace ticks and the participants that advanced. */
+export interface SeriesHeatOutcome {
+  round: number;
+  heat: number;
+  bye: boolean;
+  participants: readonly RaceParticipantIdentity[];
+  result: RaceResult;
+  startTick: number;
+  endTick: number;
+  advancedParticipantIds: readonly string[];
+}
+
+export interface SeriesOutcome {
+  champion: RaceStanding | null;
+  /** Overall standings for the series, placements 1..N. */
+  standings: RaceStanding[];
+  summary: SeriesResultSummary;
+}
+
+interface LastAppearance {
+  heat: SeriesHeatOutcome;
+  standing: RaceStanding;
+  advanced: boolean;
+}
+
+function shiftTicks(value: number | null, offset: number): number | null {
+  return value === null ? null : value + offset;
+}
+
+function heatSummary(heat: SeriesHeatOutcome): SeriesHeatResult {
+  return {
+    round: heat.round,
+    heat: heat.heat,
+    bye: heat.bye,
+    startTick: heat.startTick,
+    endTick: heat.endTick,
+    countdownTicks: heat.result.countdownTicks,
+    participantIds: heat.participants.map((participant) => participant.participantId),
+    advancedParticipantIds: [...heat.advancedParticipantIds],
+    winnerId: heat.result.winner?.participantId ?? null,
+    completionReason: heat.result.completionReason,
+    standings: heat.result.standings.map((standing) => ({
+      ...standing,
+      eliminatedTick: shiftTicks(standing.eliminatedTick, heat.startTick),
+      finishedTick: shiftTicks(standing.finishedTick, heat.startTick),
+    })),
+  };
+}
+
+/**
+ * Turns executed heats into overall series standings.
+ *
+ * Ordering: the final-heat winner is champion; other finalists follow in
+ * final-heat placement order; everyone else is ranked by the latest round they
+ * reached, then their placement in that round, then original seed. A
+ * participant can appear in at most one heat per round because the planner
+ * partitions the roster, so no one can advance twice.
+ */
+export function buildSeriesOutcome(
+  allParticipants: readonly RaceParticipantIdentity[],
+  heats: readonly SeriesHeatOutcome[],
+): SeriesOutcome {
+  if (heats.length === 0) {
+    throw new RangeError("A series needs at least one executed heat");
+  }
+  const orderedHeats = [...heats].sort((a, b) =>
+    a.round === b.round ? a.heat - b.heat : a.round - b.round,
+  );
+  const finalHeat = orderedHeats[orderedHeats.length - 1]!;
+  const championId = finalHeat.result.winner?.participantId ?? null;
+
+  const last = new Map<string, LastAppearance>();
+  for (const heat of orderedHeats) {
+    const advanced = new Set(heat.advancedParticipantIds);
+    for (const standing of heat.result.standings) {
+      last.set(standing.participantId, {
+        heat,
+        standing,
+        advanced: advanced.has(standing.participantId),
+      });
+    }
+  }
+
+  interface Row {
+    participant: RaceParticipantIdentity;
+    appearance: LastAppearance | null;
+  }
+
+  const rows: Row[] = allParticipants.map((participant) => ({
+    participant,
+    appearance: last.get(participant.participantId) ?? null,
+  }));
+
+  const rank = (row: Row): number => {
+    if (row.participant.participantId === championId) {
+      return 0;
+    }
+    if (row.appearance?.heat === finalHeat) {
+      return 1;
+    }
+    return 2;
+  };
+
+  rows.sort((a, b) => {
+    const byRank = rank(a) - rank(b);
+    if (byRank !== 0) {
+      return byRank;
+    }
+    if (rank(a) === 1) {
+      return (a.appearance?.standing.placement ?? 0) - (b.appearance?.standing.placement ?? 0);
+    }
+    if (rank(a) === 2) {
+      const roundDelta = (b.appearance?.heat.round ?? 0) - (a.appearance?.heat.round ?? 0);
+      if (roundDelta !== 0) {
+        return roundDelta;
+      }
+      const placementDelta =
+        (a.appearance?.standing.placement ?? 0) - (b.appearance?.standing.placement ?? 0);
+      if (placementDelta !== 0) {
+        return placementDelta;
+      }
+    }
+    return a.participant.seedIndex - b.participant.seedIndex;
+  });
+
+  const standings: RaceStanding[] = rows.map((row, index) => {
+    const placement = index + 1;
+    const appearance = row.appearance;
+    const standing = appearance?.standing;
+    const isChampion = row.participant.participantId === championId;
+    const isFinalist = appearance?.heat === finalHeat;
+    let status: RaceStanding["status"];
+    if (isChampion) {
+      status = "WINNER";
+    } else if (standing && isFinalist) {
+      status =
+        standing.status === "WINNER"
+          ? "SURVIVED"
+          : standing.status === "ELIMINATED"
+            ? "ELIMINATED"
+            : standing.status;
+    } else {
+      status = "ELIMINATED";
+    }
+    const localEliminated = standing?.eliminatedTick ?? null;
+    const eliminatedTick = appearance
+      ? localEliminated !== null
+        ? appearance.heat.startTick + localEliminated
+        : status === "ELIMINATED"
+          ? appearance.heat.endTick
+          : null
+      : null;
+    return {
+      participantId: row.participant.participantId,
+      seedIndex: row.participant.seedIndex,
+      displayName: row.participant.displayName,
+      countryCode: row.participant.countryCode,
+      colorPrimary: row.participant.colorPrimary,
+      placement,
+      status,
+      eliminatedTick,
+      finishedTick: appearance
+        ? shiftTicks(standing?.finishedTick ?? null, appearance.heat.startTick)
+        : null,
+      finishOrder: standing?.finishOrder ?? null,
+    };
+  });
+
+  const champion = championId
+    ? (standings.find((standing) => standing.participantId === championId) ?? null)
+    : null;
+  return {
+    champion,
+    standings,
+    summary: {
+      roundsExecuted: finalHeat.round,
+      heatCount: orderedHeats.length,
+      heats: orderedHeats.map(heatSummary),
+    },
+  };
+}
+
+/** Seeds a derived per-heat seed without ever passing the 64-bit value through Number. */
+export function deriveHeatSeed(seed: bigint, round: number, heat: number): bigint {
+  const UINT64_MASK = 0xffffffffffffffffn;
+  const mix = 0x9e3779b97f4a7c15n;
+  const index = BigInt(round * 97 + heat + 1);
+  return (seed + index * mix) & UINT64_MASK;
 }

@@ -15,6 +15,8 @@ export interface RaceRules {
   maxDurationSec: number;
   countdownSec: number;
   rounds: number;
+  /** Maximum marbles per tournament heat; every heat advances one winner. */
+  tournamentHeatSize: number;
   /** Crossing a finish-line sensor records a finish in this mode. */
   finishLineRequired: boolean;
 }
@@ -54,6 +56,8 @@ export type RaceEventType =
   | "winner"
   | "celebration"
   | "series.round"
+  | "series.heat"
+  | "series.bye"
   | "series.end";
 
 export interface RaceEvent {
@@ -81,15 +85,47 @@ export interface RaceStanding {
 }
 
 export type RaceCompletionReason =
-  "LAST_STANDING" | "ALL_FINISHED" | "ELIMINATED_ALL" | "TIME_LIMIT";
+  | "LAST_STANDING"
+  | "ALL_FINISHED"
+  | "ELIMINATED_ALL"
+  | "TIME_LIMIT"
+  | "SERIES_COMPLETE"
+  | "NO_CHAMPION";
+
+/** One executed heat in a multi-round or tournament series. */
+export interface SeriesHeatResult {
+  round: number;
+  heat: number;
+  bye: boolean;
+  startTick: number;
+  endTick: number;
+  /** Countdown ticks at the start of this heat; identical for every heat. */
+  countdownTicks: number;
+  participantIds: string[];
+  advancedParticipantIds: string[];
+  winnerId: string | null;
+  completionReason: RaceCompletionReason;
+  standings: RaceStanding[];
+}
+
+export interface SeriesResultSummary {
+  roundsExecuted: number;
+  heatCount: number;
+  heats: SeriesHeatResult[];
+}
 
 export interface RaceResult {
   mode: RaceType;
   completed: boolean;
   completionReason: RaceCompletionReason;
+  /** Snapshot count times the snapshot interval; Section 8.5.1 semantics. */
   durationTicks: number;
   durationSeconds: number;
   countdownSeconds: number;
+  /** Simulation ticks spent counting down before the race starts. */
+  countdownTicks: number;
+  /** First racing tick; equals countdownTicks. */
+  raceStartTick: number;
   maxDurationSec: number;
   frameCount: number;
   winner: RaceStanding | null;
@@ -97,6 +133,8 @@ export interface RaceResult {
   activeCount: number;
   eliminatedCount: number;
   finishedCount: number;
+  /** Present for MULTI_ROUND and TOURNAMENT runs. */
+  series?: SeriesResultSummary;
 }
 
 export interface RaceHeatOptions {
