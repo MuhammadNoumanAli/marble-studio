@@ -126,9 +126,9 @@ describe("track physics", () => {
   it("rejects unknown obstacle keys with an actionable error", async () => {
     const track = buildPhase4TestTrack();
     track.obstacles[0]!.key = "unknown-obstacle";
-    await expect(
-      createPhysicsSimulation({ seed: SEED, marbleCount: 4, track }),
-    ).rejects.toThrow(/Unknown obstacle definition "unknown-obstacle"/);
+    await expect(createPhysicsSimulation({ seed: SEED, marbleCount: 4, track })).rejects.toThrow(
+      /Unknown obstacle definition "unknown-obstacle"/,
+    );
   });
 
   it("consumes a new definition through the registry without loop changes", async () => {
