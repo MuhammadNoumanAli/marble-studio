@@ -574,7 +574,7 @@ export const OBSTACLE_DEFINITIONS: readonly ObstacleDefinition[] = [
     key: "elimination-hole",
     name: "Elimination Hole",
     category: "HAZARD",
-    colliderType: "TRIGGER_CUBOID",
+    colliderType: "TRIGGER_CYLINDER",
     difficulty: 2,
     defaultElevation: 0,
     description: "A sensor ring that marks where marbles are eliminated.",

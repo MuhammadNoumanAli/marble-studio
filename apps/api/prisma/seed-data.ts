@@ -113,7 +113,7 @@ export const BUILT_IN_OBSTACLES: BuiltInObstacle[] = [
     key: "elimination-hole",
     name: "Elimination Hole",
     category: "HAZARD",
-    colliderType: "TRIGGER_CUBOID",
+    colliderType: "TRIGGER_CYLINDER",
     difficulty: 2,
     defaultConfig: { radius: 1.2, depth: 2 },
   },
