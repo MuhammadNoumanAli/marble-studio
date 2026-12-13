@@ -25,6 +25,7 @@ import {
 import { OBSTACLE_DEFINITIONS, type ObstacleDefinition } from "@marble-studio/obstacle-library";
 import {
   TrackPreviewScene,
+  disposeGlbObject,
   parseGlbObject,
   type TrackPreviewStats,
 } from "@marble-studio/three-engine";
@@ -175,6 +176,19 @@ export function TrackBuilderPage() {
   const requestedModels = useRef(new Set<string>());
   const modelCache = useRef(new Map<string, Awaited<ReturnType<typeof parseGlbObject>>>());
   const dragRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+  // Parsed GLB objects are owned by this cache, not by the preview scene, so
+  // the cache has to release their GPU resources when the builder unmounts.
+  useEffect(() => {
+    const cache = modelCache.current;
+    const requested = requestedModels.current;
+    return () => {
+      for (const object of cache.values()) {
+        disposeGlbObject(object);
+      }
+      cache.clear();
+      requested.clear();
+    };
+  }, []);
   // The scene is created when the canvas mounts, which can happen in the same
   // commit that loads the saved config. Effects re-run in StrictMode, so the
   // scene must read the latest document itself instead of relying on the

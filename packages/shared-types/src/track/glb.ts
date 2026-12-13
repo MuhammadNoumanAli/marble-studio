@@ -5,6 +5,27 @@ const CHUNK_JSON = 0x4e4f534a; // "JSON"
 const CHUNK_BINARY = 0x004e4942; // "BIN\0"
 const MAX_TRIANGLES = 250_000;
 const MAX_EXTENT = 120;
+/** Matches the base64 payload cap in `GlbUploadSchema` (40 MB base64 ≈ 30 MB). */
+export const MAX_GLB_BYTES = 30_000_000;
+
+const COMPONENT_BYTES: Readonly<Record<number, number>> = {
+  5120: 1, // BYTE
+  5121: 1, // UNSIGNED_BYTE
+  5122: 2, // SHORT
+  5123: 2, // UNSIGNED_SHORT
+  5125: 4, // UNSIGNED_INT
+  5126: 4, // FLOAT
+};
+
+const TYPE_COMPONENTS: Readonly<Record<string, number>> = {
+  SCALAR: 1,
+  VEC2: 2,
+  VEC3: 3,
+  VEC4: 4,
+  MAT2: 4,
+  MAT3: 9,
+  MAT4: 16,
+};
 
 export interface GlbBounds {
   min: Vec3;
@@ -74,6 +95,19 @@ interface GltfBuffer {
   byteLength?: number;
 }
 
+interface GltfBufferView {
+  buffer?: number;
+  byteOffset?: number;
+  byteLength?: number;
+  byteStride?: number;
+}
+
+interface GltfImage {
+  uri?: string;
+  bufferView?: number;
+  mimeType?: string;
+}
+
 interface GltfJson {
   asset?: { version?: string; generator?: string };
   scene?: number;
@@ -81,9 +115,11 @@ interface GltfJson {
   nodes?: GltfNode[];
   meshes?: GltfMesh[];
   accessors?: GltfAccessor[];
+  bufferViews?: GltfBufferView[];
+  buffers?: GltfBuffer[];
+  images?: GltfImage[];
   materials?: unknown[];
   animations?: unknown[];
-  buffers?: GltfBuffer[];
 }
 
 function issue(
@@ -253,6 +289,194 @@ function emptyReport(byteLength: number): GlbValidationReport {
   };
 }
 
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function nodeTransformIsFinite(node: GltfNode): boolean {
+  for (const values of [node.matrix, node.translation, node.rotation, node.scale]) {
+    if (values && !values.every((value) => isFiniteNumber(value))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that buffer views and accessors stay inside the BIN chunk and that
+ * every accessor is aligned to its component size. Without this check a
+ * crafted GLB can point readers at arbitrary memory or bogus strides.
+ */
+function validateBinaryLayout(
+  gltf: GltfJson,
+  binaryLength: number,
+  report: GlbValidationReport,
+): void {
+  const buffers = gltf.buffers ?? [];
+  const views = gltf.bufferViews ?? [];
+  const accessors = gltf.accessors ?? [];
+
+  views.forEach((view, index) => {
+    const path = `bufferViews[${index}]`;
+    if (!isNonNegativeInteger(view.buffer) || view.buffer >= buffers.length) {
+      issue(
+        report.issues,
+        path,
+        `Buffer view references missing buffer ${String(view.buffer)}; the model is incomplete.`,
+      );
+      return;
+    }
+    const buffer = buffers[view.buffer];
+    const declared =
+      buffer && isNonNegativeInteger(buffer.byteLength) ? buffer.byteLength : binaryLength;
+    const offset = view.byteOffset ?? 0;
+    const length = view.byteLength;
+    if (!isNonNegativeInteger(offset)) {
+      issue(
+        report.issues,
+        `${path}.byteOffset`,
+        "Buffer view byteOffset must be a non-negative integer.",
+      );
+      return;
+    }
+    if (!isNonNegativeInteger(length) || length === 0) {
+      issue(
+        report.issues,
+        `${path}.byteLength`,
+        "Buffer view byteLength must be a positive integer.",
+      );
+      return;
+    }
+    if (offset + length > declared || offset + length > binaryLength) {
+      issue(
+        report.issues,
+        `${path}`,
+        `Buffer view needs bytes ${offset}..${offset + length} but the buffer holds ${Math.min(declared, binaryLength)}.`,
+      );
+    }
+    if (view.byteStride !== undefined) {
+      if (
+        !isNonNegativeInteger(view.byteStride) ||
+        view.byteStride < 4 ||
+        view.byteStride > 252 ||
+        view.byteStride % 4 !== 0
+      ) {
+        issue(
+          report.issues,
+          `${path}.byteStride`,
+          "Buffer view byteStride must be a multiple of 4 between 4 and 252.",
+        );
+      }
+    }
+  });
+
+  accessors.forEach((accessor, index) => {
+    const path = `accessors[${index}]`;
+    const componentBytes =
+      accessor.componentType !== undefined ? COMPONENT_BYTES[accessor.componentType] : undefined;
+    if (componentBytes === undefined) {
+      issue(
+        report.issues,
+        `${path}.componentType`,
+        `Unsupported accessor componentType ${String(accessor.componentType)}.`,
+      );
+    }
+    const components = accessor.type !== undefined ? TYPE_COMPONENTS[accessor.type] : undefined;
+    if (components === undefined) {
+      issue(report.issues, `${path}.type`, `Unsupported accessor type ${String(accessor.type)}.`);
+    }
+    if (
+      accessor.count !== undefined &&
+      (!Number.isInteger(accessor.count) || accessor.count <= 0)
+    ) {
+      issue(report.issues, `${path}.count`, "Accessor count must be a positive integer.");
+    }
+    if (accessor.bufferView === undefined) {
+      // A zero-filled accessor is valid and needs no buffer view.
+      return;
+    }
+    const view = views[accessor.bufferView];
+    if (!view) {
+      issue(
+        report.issues,
+        `${path}.bufferView`,
+        `Buffer view ${accessor.bufferView} does not exist.`,
+      );
+      return;
+    }
+    if (
+      componentBytes === undefined ||
+      components === undefined ||
+      accessor.count === undefined ||
+      !Number.isInteger(accessor.count) ||
+      accessor.count <= 0
+    ) {
+      return;
+    }
+    const elementBytes = componentBytes * components;
+    const stride = isNonNegativeInteger(view.byteStride) ? view.byteStride : elementBytes;
+    const elementOffset = accessor.byteOffset ?? 0;
+    if (!isNonNegativeInteger(elementOffset)) {
+      issue(
+        report.issues,
+        `${path}.byteOffset`,
+        "Accessor byteOffset must be a non-negative integer.",
+      );
+      return;
+    }
+    const absolute = (view.byteOffset ?? 0) + elementOffset;
+    if (absolute % componentBytes !== 0) {
+      issue(
+        report.issues,
+        `${path}`,
+        `Accessor offset ${absolute} is not aligned to its ${componentBytes}-byte component.`,
+      );
+    }
+    if (isNonNegativeInteger(view.byteLength)) {
+      const required = (accessor.count - 1) * stride + elementBytes;
+      if (elementOffset + required > view.byteLength) {
+        issue(
+          report.issues,
+          `${path}`,
+          `Accessor needs ${elementOffset + required} bytes but its buffer view holds ${view.byteLength}.`,
+        );
+      }
+    }
+    if (elementBytes > stride) {
+      issue(
+        report.issues,
+        `${path}`,
+        `Accessor element (${elementBytes} bytes) is larger than the buffer view byteStride (${stride}).`,
+      );
+    }
+  });
+
+  (gltf.images ?? []).forEach((image, index) => {
+    const path = `images[${index}]`;
+    if (typeof image.uri === "string") {
+      if (!image.uri.startsWith("data:")) {
+        issue(
+          report.issues,
+          `${path}.uri`,
+          "External image URIs are not supported; embed the texture in the .glb file.",
+        );
+      }
+      return;
+    }
+    if (image.bufferView === undefined) {
+      issue(report.issues, path, "Image has neither a bufferView nor an embedded data URI.");
+      return;
+    }
+    if (!views[image.bufferView]) {
+      issue(report.issues, `${path}.bufferView`, `Buffer view ${image.bufferView} does not exist.`);
+    }
+  });
+}
+
 /**
  * Validates a binary glTF (GLB) container before it is accepted as a track
  * model. The report is actionable: every issue names the offending JSON path.
@@ -264,6 +488,15 @@ export function validateGlb(
 ): GlbValidationReport {
   const bytes = toUint8(input);
   const report = emptyReport(bytes.byteLength);
+
+  if (bytes.byteLength > MAX_GLB_BYTES) {
+    issue(
+      report.issues,
+      "header.length",
+      `The file is ${bytes.byteLength} bytes; the limit is ${MAX_GLB_BYTES} bytes. Simplify the model before uploading.`,
+    );
+    return report;
+  }
 
   if (bytes.byteLength < 12) {
     issue(report.issues, "header", "File is shorter than the 12-byte GLB header.");
@@ -390,6 +623,8 @@ export function validateGlb(
     }
   }
 
+  validateBinaryLayout(gltf, binaryLength, report);
+
   const bounds = new BoundsAccumulator();
   const visited = new Set<number>();
 
@@ -402,6 +637,17 @@ export function validateGlb(
     const node = nodes[nodeIndex];
     if (!node) {
       issue(report.issues, `nodes[${nodeIndex}]`, "Node references a missing index.");
+      return;
+    }
+    if (node.matrix && node.matrix.length !== 16) {
+      issue(
+        report.issues,
+        `nodes[${nodeIndex}].matrix`,
+        "Node matrix must contain exactly 16 numbers.",
+      );
+    }
+    if (!nodeTransformIsFinite(node)) {
+      issue(report.issues, `nodes[${nodeIndex}]`, "Node transform contains non-finite values.");
       return;
     }
     const world = multiplyMat4(parent, nodeMatrix(node));
@@ -446,7 +692,29 @@ export function validateGlb(
               "POSITION accessor is missing min/max, so collision bounds cannot be derived. Re-export with accessor bounds.",
             );
           } else {
-            bounds.addAccessor(position, world);
+            const min = position.min;
+            const max = position.max;
+            const finite =
+              min.length >= 3 &&
+              max.length >= 3 &&
+              [min[0], min[1], min[2], max[0], max[1], max[2]].every((value) =>
+                isFiniteNumber(value),
+              );
+            if (!finite) {
+              issue(
+                report.issues,
+                `accessors[${positionIndex}]`,
+                "POSITION accessor min/max must contain three finite numbers.",
+              );
+            } else if (min[0]! > max[0]! || min[1]! > max[1]! || min[2]! > max[2]!) {
+              issue(
+                report.issues,
+                `accessors[${positionIndex}]`,
+                "POSITION accessor min exceeds max on at least one axis.",
+              );
+            } else {
+              bounds.addAccessor(position, world);
+            }
           }
 
           const mode = primitive.mode ?? 4;

@@ -18,3 +18,21 @@ export async function parseGlbObject(data: ArrayBuffer): Promise<THREE.Group> {
     );
   });
 }
+
+/**
+ * Frees the GPU resources owned by a parsed GLB scene graph. Scenes receive
+ * externally parsed models by reference, so the owner of the parse result is
+ * responsible for disposing it when the model leaves the cache.
+ */
+export function disposeGlbObject(root: THREE.Object3D): void {
+  root.traverse((object) => {
+    const mesh = object as THREE.Mesh;
+    mesh.geometry?.dispose();
+    const material = mesh.material as THREE.Material | THREE.Material[] | undefined;
+    if (Array.isArray(material)) {
+      material.forEach((entry) => entry.dispose());
+    } else {
+      material?.dispose();
+    }
+  });
+}

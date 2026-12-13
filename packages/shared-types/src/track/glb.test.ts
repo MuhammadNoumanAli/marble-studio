@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatGlbIssues, validateGlb } from "./glb.js";
+import { formatGlbIssues, MAX_GLB_BYTES, validateGlb } from "./glb.js";
 
 interface GlbOptions {
   binLength?: number;
@@ -59,6 +59,10 @@ function validJson(overrides: Record<string, unknown> = {}): Record<string, unkn
         max: [1, 2, 3],
       },
       { bufferView: 1, componentType: 5123, count: 3, type: "SCALAR" },
+    ],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 36 },
+      { buffer: 0, byteOffset: 36, byteLength: 6 },
     ],
     buffers: [{ byteLength: 56 }],
     ...overrides,
@@ -159,6 +163,107 @@ describe("validateGlb", () => {
     const report = validateGlb(buildGlb(json));
     expect(report.valid).toBe(false);
     expect(report.issues.some((entry) => entry.path === "buffers[0].uri")).toBe(true);
+  });
+
+  it("rejects external image URIs but accepts embedded data URIs", () => {
+    const external = validateGlb(
+      buildGlb(validJson({ images: [{ uri: "https://example.com/albedo.png" }] })),
+    );
+    expect(external.valid).toBe(false);
+    expect(external.issues.some((entry) => entry.path === "images[0].uri")).toBe(true);
+
+    const embedded = validateGlb(
+      buildGlb(
+        validJson({
+          images: [{ uri: "data:image/png;base64,AAAA", mimeType: "image/png" }],
+        }),
+      ),
+    );
+    expect(embedded.valid).toBe(true);
+  });
+
+  it("rejects buffer views that exceed the BIN chunk", () => {
+    const json = validJson({
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 1000 },
+        { buffer: 0, byteOffset: 36, byteLength: 6 },
+      ],
+    });
+    const report = validateGlb(buildGlb(json));
+    expect(report.valid).toBe(false);
+    expect(report.issues.some((entry) => entry.path === "bufferViews[0]")).toBe(true);
+  });
+
+  it("rejects accessors that do not fit their buffer view", () => {
+    const json = validJson({
+      accessors: [
+        {
+          bufferView: 0,
+          componentType: 5126,
+          count: 100,
+          type: "VEC3",
+          min: [0, 0, 0],
+          max: [1, 2, 3],
+        },
+        { bufferView: 1, componentType: 5123, count: 3, type: "SCALAR" },
+      ],
+    });
+    const report = validateGlb(buildGlb(json));
+    expect(report.valid).toBe(false);
+    expect(
+      report.issues.some(
+        (entry) => entry.path === "accessors[0]" && entry.message.includes("buffer view holds"),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects misaligned accessors", () => {
+    const json = validJson({
+      bufferViews: [
+        { buffer: 0, byteOffset: 2, byteLength: 36 },
+        { buffer: 0, byteOffset: 40, byteLength: 6 },
+      ],
+    });
+    const report = validateGlb(buildGlb(json));
+    expect(report.valid).toBe(false);
+    expect(
+      report.issues.some(
+        (entry) => entry.path === "accessors[0]" && entry.message.includes("not aligned"),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects non-finite POSITION bounds", () => {
+    const raw = JSON.stringify(validJson()).replace('"max":[1,2,3]', '"max":[1e400,2,3]');
+    const report = validateGlb(buildGlb(null, { rawJson: raw }));
+    expect(report.valid).toBe(false);
+    expect(
+      report.issues.some(
+        (entry) => entry.path === "accessors[0]" && entry.message.includes("finite numbers"),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects non-finite node transforms", () => {
+    const raw = JSON.stringify(validJson()).replace(
+      '"nodes":[{"mesh":0}]',
+      '"nodes":[{"mesh":0,"translation":[1e400,0,0]}]',
+    );
+    const report = validateGlb(buildGlb(null, { rawJson: raw }));
+    expect(report.valid).toBe(false);
+    expect(
+      report.issues.some(
+        (entry) => entry.path === "nodes[0]" && entry.message.includes("non-finite"),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects files above the byte cap", () => {
+    const bytes = new Uint8Array(MAX_GLB_BYTES + 1);
+    const report = validateGlb(bytes);
+    expect(report.valid).toBe(false);
+    expect(report.issues[0]?.path).toBe("header.length");
+    expect(report.issues[0]?.message).toContain("limit");
   });
 
   it("formats only error issues for API responses", () => {
