@@ -41,6 +41,7 @@ export const RenderJobPreset = {
   DRAFT: "DRAFT",
   STANDARD: "STANDARD",
   FINAL: "FINAL",
+  SHORTS: "SHORTS",
 } as const;
 export type RenderJobPreset = (typeof RenderJobPreset)[keyof typeof RenderJobPreset];
 

@@ -9,5 +9,6 @@ export * from "./schemas/participant.js";
 export * from "./schemas/track.js";
 export * from "./schemas/media.js";
 export * from "./schemas/camera.js";
+export * from "./schemas/render.js";
 export * from "./simulation/arena.js";
 export * from "./track/index.js";

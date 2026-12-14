@@ -28,6 +28,11 @@ export interface TrackPreviewOptions {
   devicePixelRatio?: number;
   track: TrackConfigV1;
   registry?: ObstacleRegistry;
+  /**
+   * Renderer overrides used by the offline render page. The editor keeps the
+   * defaults; capture may disable antialiasing or preserve the drawing buffer.
+   */
+  renderer?: { antialias?: boolean; preserveDrawingBuffer?: boolean };
 }
 
 export interface TrackPreviewStats {
@@ -144,10 +149,11 @@ export class TrackPreviewScene {
     this.scene = new THREE.Scene();
     this.renderer = new THREE.WebGLRenderer({
       canvas: options.canvas,
-      antialias: true,
+      antialias: options.renderer?.antialias ?? true,
       alpha: false,
       powerPreference: "high-performance",
       stencil: false,
+      preserveDrawingBuffer: options.renderer?.preserveDrawingBuffer ?? false,
     });
     this.renderer.setPixelRatio(Math.min(options.devicePixelRatio ?? 1, 2));
     this.renderer.setSize(options.width, options.height, false);
