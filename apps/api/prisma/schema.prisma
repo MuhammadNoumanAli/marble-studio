@@ -18,10 +18,11 @@ model Project {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  races       Race[]
-  tracks      Track[]
-  thumbnails  Thumbnail[]
-  mediaAssets MediaAsset[]
+  races            Race[]
+  tracks           Track[]
+  thumbnails       Thumbnail[]
+  mediaAssets      MediaAsset[]
+  cameraSequences  CameraSequence[]
 
   @@index([status])
   @@index([updatedAt])
@@ -51,6 +52,7 @@ model Race {
   renderJobs     RenderJob[]
   thumbnails     Thumbnail[]
   videoExports   VideoExport[]
+  cameraSequence CameraSequence?
 
   @@index([projectId])
   @@index([projectId, status])
@@ -160,6 +162,24 @@ model SimulationHeat {
 
   @@unique([runId, round, heatIndex])
   @@index([runId])
+}
+
+/// One saved camera timeline per race. The sequence is canonically hashed so a
+/// reload can prove it round-tripped exactly.
+model CameraSequence {
+  id         String   @id @default(cuid())
+  raceId     String   @unique
+  projectId  String
+  aspect     String   @default("landscape") // landscape | vertical
+  configJson String
+  configHash String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  race    Race    @relation(fields: [raceId], references: [id], onDelete: Cascade)
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
 }
 
 model RenderJob {

@@ -7,6 +7,7 @@ import {
   COUNTRIES,
   TRACK_ENVIRONMENT_KEYS,
   TRACK_SEGMENT_TYPES,
+  canonicalize,
   createTrackSegment,
   type TrackSegment,
 } from "@marble-studio/shared-types";
@@ -1550,6 +1551,118 @@ describe("Marble Studio API", () => {
     ).toBe(false);
 
     await request(baseUrl).delete(`/api/projects/${healthyProjectId}`).expect(200);
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("round-trips a camera timeline exactly and rejects invalid sequences", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Camera Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({ name: "Camera Race", seed: "aaaabbbbccccdddd" })
+      .expect(201);
+    const raceId = race.body.id as string;
+
+    await request(baseUrl).get(`/api/races/${raceId}/camera`).expect(404);
+
+    const pose = {
+      anchor: "field",
+      marbleSeedIndex: null,
+      yawDeg: -24,
+      pitchDeg: 28,
+      distance: 32,
+      zoom: 1,
+      fov: 44,
+      targetOffset: { x: 0, y: 0, z: 0 },
+    };
+    const config = {
+      version: 1,
+      aspect: "vertical",
+      overlays: { title: true, leaderboard: false, eliminations: true },
+      shots: [
+        {
+          id: "shot-1",
+          name: "Establish",
+          rig: "stadium",
+          durationSec: 5,
+          easing: "ease-in-out",
+          transition: "cut",
+          transitionSec: 0,
+          from: pose,
+          to: { ...pose, distance: 26 },
+        },
+        {
+          id: "shot-2",
+          name: "Leader",
+          rig: "follow",
+          durationSec: 4,
+          easing: "smoothstep",
+          transition: "smooth",
+          transitionSec: 0.8,
+          from: { ...pose, anchor: "leader" },
+          to: { ...pose, anchor: "leader", pitchDeg: 18 },
+        },
+      ],
+    };
+
+    const saved = await request(baseUrl)
+      .put(`/api/races/${raceId}/camera`)
+      .send({ config })
+      .expect(200);
+    expect(saved.body.raceId).toBe(raceId);
+    expect(saved.body.projectId).toBe(projectId);
+    expect(saved.body.aspect).toBe("vertical");
+    expect(saved.body.configHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(saved.body.configJson).toBe(canonicalize(config));
+
+    const loaded = await request(baseUrl).get(`/api/races/${raceId}/camera`).expect(200);
+    expect(JSON.parse(loaded.body.configJson)).toEqual(config);
+    expect(loaded.body.configHash).toBe(saved.body.configHash);
+
+    const resaved = await request(baseUrl)
+      .put(`/api/races/${raceId}/camera`)
+      .send({ config })
+      .expect(200);
+    expect(resaved.body.id).toBe(saved.body.id);
+    expect(resaved.body.configHash).toBe(saved.body.configHash);
+
+    const changed = {
+      ...config,
+      shots: config.shots.map((shot) =>
+        shot.id === "shot-1" ? { ...shot, durationSec: 6.5, name: "Wide open" } : shot,
+      ),
+    };
+    const updated = await request(baseUrl)
+      .put(`/api/races/${raceId}/camera`)
+      .send({ config: changed })
+      .expect(200);
+    expect(updated.body.configHash).not.toBe(saved.body.configHash);
+    const changedLoad = await request(baseUrl).get(`/api/races/${raceId}/camera`).expect(200);
+    expect(JSON.parse(changedLoad.body.configJson)).toEqual(changed);
+
+    const marbleWithoutSeed = {
+      ...config,
+      shots: [
+        {
+          ...config.shots[0]!,
+          from: { ...pose, anchor: "marble", marbleSeedIndex: null },
+        },
+      ],
+    };
+    await request(baseUrl)
+      .put(`/api/races/${raceId}/camera`)
+      .send({ config: marbleWithoutSeed })
+      .expect(400);
+    await request(baseUrl)
+      .put(`/api/races/${raceId}/camera`)
+      .send({ config: { ...config, shots: [] } })
+      .expect(400);
+
+    await request(baseUrl).delete(`/api/races/${raceId}/camera`).expect(200);
+    await request(baseUrl).get(`/api/races/${raceId}/camera`).expect(404);
     await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
   });
 });
