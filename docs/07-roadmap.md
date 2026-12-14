@@ -242,6 +242,8 @@ Not included
 
 ## Phase 7 — Offline render worker and frame capture (~4–6 days)
 
+Status: **implemented** — pending acceptance review.
+
 Scope
 
 - Worker skeleton: claim/heartbeat/status/retry, stale-job recovery, single-job concurrency.

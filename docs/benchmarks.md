@@ -65,3 +65,33 @@ All runs produced frames. Slow results are recorded as measured; the preview may
 
 Reminder: preview budgets are p95 targets, not averages, and this machine is the documented
 15 W i5-6300U target. Results above do not change the fixed 1/60 s simulation step.
+
+## 8.7.7 Segmentation proof-of-concept (Phase 7 gate)
+
+- Date: 2026-12-14T06:02:46.897Z
+- Commit: 6de8014
+- Machine: Intel(R) Core(TM) i5-6300U CPU @ 2.40GHz, 15.9 GiB RAM (4.6 GiB free)
+- OS: win32 x64, Node v22.12.0
+- Browser: Playwright Chromium (see package.json), viewport 1280×720, DPR 1
+- FFmpeg: ffmpeg version 8.0.1-essentials_build-www.gyan.dev Copyright (c) 2000-2025 the FFmpeg developers
+- Page: WebCodecs H.264 High `avc1.64002A`, Annex-B, prefer-hardware, 5 Mbps, keyframe every 60 frames
+- Artifacts: `storage/bench/segmentation-2026-12-14T06-02-15-986Z/`, summary `test-results/gpu/segmentation-poc.json`
+
+| Variant | Segment | Frames | Duration | Bytes | SPS/PPS hash | Decode alone |
+| --- | --- | --- | --- | --- | --- | --- |
+| separate | 0 | 60 | 2.000 s | 612125 | `a9f2f8a0d45b3513…` | pass |
+| separate | 1 | 60 | 2.000 s | 649303 | `a9f2f8a0d45b3513…` | pass |
+| separate | 2 | 60 | 2.000 s | 654535 | `a9f2f8a0d45b3513…` | pass |
+| control | 0 | 60 | 2.000 s | 612125 | `a9f2f8a0d45b3513…` | pass |
+| control | 1 | 60 | 2.000 s | 732038 | `a9f2f8a0d45b3513…` | pass |
+| control | 2 | 60 | 2.000 s | 748019 | `a9f2f8a0d45b3513…` | pass |
+
+| Variant | Concatenated | Frames | Duration | moov before mdat | Full decode |
+| --- | --- | --- | --- | --- | --- |
+| separate | 0+1+2 | 180 | 6.000 s | yes | pass |
+| separate | 0+2 | 120 | 4.000 s | yes | pass |
+| control | 0+1+2 | 180 | 6.000 s | yes | pass |
+| control | 0+2 | 120 | 4.000 s | yes | pass |
+
+SPS/PPS across the three separate encoder instances: **identical** — cross-session resume by Annex-B concatenation is allowed, which is what the render worker does.
+Each segment also remuxes and decodes alone, and the 0+2 concatenation yields exactly 120 frames and 4.000 s, proving every segment begins with an independent IDR.

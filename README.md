@@ -12,7 +12,10 @@ and tournament execution, a trace-timeline countdown, sensor-driven elimination 
 detection, persisted runs and heats, a checksummed MST1 trace replay and the Race Day results
 screens. Phase 6 adds the camera system: seven rigs, an eased shot timeline with cut/smooth
 transitions, 16:9 and 9:16 framing, a persisted per-race camera sequence and a live HUD preview
-over the stored trace.
+over the stored trace. Phase 7 adds the offline render pipeline: a single-job API queue with
+retry and stale recovery, a Playwright render worker that captures 720p30 H.264 through
+WebCodecs over a binary WebSocket, resumable ten-second segments, FFmpeg remux and validated
+MP4 downloads, and a production page for queueing and monitoring renders.
 
 The architecture package lives in [`docs/`](docs/). Scope comes from
 [`docs/07-roadmap.md`](docs/07-roadmap.md); measured results live in
@@ -24,7 +27,7 @@ The architecture package lives in [`docs/`](docs/). Scope comes from
 | ------- | ---------- | ---------------------------------------------------------------------------------------------------------------------- |
 | Node.js | 22.12.0    | `.nvmrc`; `engines` allows `>=22.12.0 <25`                                                                             |
 | pnpm    | 12.29.0    | `packageManager` pin; corepack bundled with Node is broken on this machine, install with `npm install -g pnpm@12.29.0` |
-| FFmpeg  | 8.x        | `ffmpeg` on `PATH` or `FFMPEG_PATH`; `ffprobe` required from Phase 7                                                   |
+| FFmpeg  | 8.x        | `ffmpeg` on `PATH` or `FFMPEG_PATH`; `ffprobe` via `FFPROBE_PATH` or the bundled `ffprobe-static` fallback             |
 | Git     | any recent |                                                                                                                        |
 
 ## First-time setup
@@ -63,35 +66,37 @@ metrics.
 
 ## Commands
 
-| Command              | Action                                                                         |
-| -------------------- | ------------------------------------------------------------------------------ |
-| `pnpm dev`           | Build packages, then watch packages and serve web (5173) + API (4000)          |
-| `pnpm build`         | Topological build of packages and apps                                         |
-| `pnpm typecheck`     | `tsc --noEmit` in every workspace                                              |
-| `pnpm lint`          | ESLint 9 flat config                                                           |
-| `pnpm format:check`  | Prettier check                                                                 |
-| `pnpm test`          | Package build, Prisma generate, API build, Vitest unit + API integration tests |
-| `pnpm test:e2e`      | Rebuild the isolated E2E database, then run Playwright on ports 4400/5273      |
-| `pnpm gen:countries` | Regenerate the country catalog from `countries-list` + native flag aspects     |
-| `pnpm gen:flags`     | Rasterize every catalog flag to `assets/flags/<code>.png` + `LICENSES.txt`     |
-| `pnpm check:flags`   | Verify 250 flags at 512×288 with alpha; runs inside `pnpm test`                |
-| `pnpm db:generate`   | Regenerate the Prisma client (ESM)                                             |
-| `pnpm db:migrate`    | Apply committed migrations                                                     |
-| `pnpm db:seed`       | Upsert built-in obstacle definitions                                           |
-| `pnpm probe:ffmpeg`  | Report available H.264 encoders and ffprobe availability                       |
-| `pnpm probe:webgl`   | Run the headless/headed WebGL diagnostic matrix and append docs/benchmarks.md  |
-| `pnpm bench:sim`     | Benchmark 10/20/50/100 marbles at 720p30 and append docs/benchmarks.md         |
-| `pnpm check:disk`    | Report free space against `RENDER_MIN_FREE_GB`                                 |
+| Command                 | Action                                                                         |
+| ----------------------- | ------------------------------------------------------------------------------ |
+| `pnpm dev`              | Build packages, then watch packages and serve web (5173) + API (4000)          |
+| `pnpm build`            | Topological build of packages and apps                                         |
+| `pnpm typecheck`        | `tsc --noEmit` in every workspace                                              |
+| `pnpm lint`             | ESLint 9 flat config                                                           |
+| `pnpm format:check`     | Prettier check                                                                 |
+| `pnpm test`             | Package build, Prisma generate, API build, Vitest unit + API integration tests |
+| `pnpm test:e2e`         | Rebuild the isolated E2E database, then run Playwright on ports 4400/5273      |
+| `pnpm gen:countries`    | Regenerate the country catalog from `countries-list` + native flag aspects     |
+| `pnpm gen:flags`        | Rasterize every catalog flag to `assets/flags/<code>.png` + `LICENSES.txt`     |
+| `pnpm check:flags`      | Verify 250 flags at 512×288 with alpha; runs inside `pnpm test`                |
+| `pnpm db:generate`      | Regenerate the Prisma client (ESM)                                             |
+| `pnpm db:migrate`       | Apply committed migrations                                                     |
+| `pnpm db:seed`          | Upsert built-in obstacle definitions                                           |
+| `pnpm probe:ffmpeg`     | Report available H.264 encoders and ffprobe availability                       |
+| `pnpm probe:webgl`      | Run the headless/headed WebGL diagnostic matrix and append docs/benchmarks.md  |
+| `pnpm bench:sim`        | Benchmark 10/20/50/100 marbles at 720p30 and append docs/benchmarks.md         |
+| `pnpm poc:segmentation` | Run the docs/08 §8.7.7 segment PoC and append docs/benchmarks.md               |
+| `pnpm check:disk`       | Report free space against `RENDER_MIN_FREE_GB`                                 |
 
-Ports: web 5173, API 4000 (`/api` prefix), render worker 4100 in Phase 7. The E2E suite starts
+Ports: web 5173, API 4000 (`/api` prefix), render worker 4100 (Phase 7+). The E2E suite starts
 its own API and web servers on 4400/5273 against `storage/db/marble-e2e.db`, so it can run
 while `pnpm dev` is active and never touches the development database.
 
 ## Layout
 
 ```
-apps/web            React 19 + Vite 7 SPA; /simulation, /flags and project-scoped designer, track builder, Race Day, replay and cameras
-apps/api            NestJS 12 (ESM) REST API + Socket.IO gateway + Prisma 7
+apps/web            React 19 + Vite 7 SPA; /simulation, /flags and project-scoped designer, track builder, Race Day, replay, cameras and production; render.html capture runtime
+apps/api            NestJS 12 (ESM) REST API + Socket.IO gateway + Prisma 7; render-job queue and token-guarded internal worker endpoints
+apps/render-worker  Node 22 worker: claim loop, Playwright Chromium capture, segment resume, FFmpeg remux and MP4 validation
 packages/shared-types    Zod schemas, enums, canonical JSON/hash, arena, countries, track geometry, camera timelines and GLB validation
 packages/simulation-core Seeded sfc32 PRNG, fixed 1/60 s clock, snapshots, slerp interpolation, MST1 trace writer/reader and checksums
 packages/race-engine    Heat state machine, series/tournament execution, events, templates and standings
@@ -101,10 +106,77 @@ packages/three-engine    WebGL2 renderer, quality presets, instanced marbles, fl
 packages/obstacle-library  Thirteen data-driven obstacle definitions, colliders, motion and metadata
 packages/ui         Theme tokens and shadcn-style primitives
 assets/flags        Generated 512×288 flag PNGs and LICENSES.txt (public-domain sources)
-scripts             probes, benchmarks, disk check, country/flag generation and validation
+scripts             probes, benchmarks, segmentation PoC, disk check, country/flag generation and validation
 tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder, race-day, cameras and WebGL tests
 storage             Runtime data (database, traces, renders, exports); git-ignored
 ```
+
+## Phase 7 status
+
+**Implemented**
+
+- `RenderJob` is a persisted queue with one global active job. States are
+  `QUEUED → PREPARING → RENDERING → MUXING → COMPLETED`, with `CANCELLING → CANCELLED` and
+  `FAILED`; retries stop at `RENDER_MAX_ATTEMPTS`, a heartbeat older than 30 s requeues the job
+  (or finalizes a stale cancel), and create/cancel/list/get subscribe to Socket.IO progress
+  events. `POST /api/internal/jobs/*` (claim, heartbeat, status, log) is guarded by
+  `WORKER_API_TOKEN` (`x-worker-token`); the claim response carries the content-derived
+  `run.traceRunId`, never the mutable database row id.
+- Trace access for rendering uses a single-use page token (query `?token=` or `x-render-token`):
+  `/api/internal/jobs/:id/trace` and `/events` return `Accept-Ranges`, `ETag` (trace checksum),
+  honour `If-Range`, answer `HEAD`, `206` for a single range and `416` for an unsatisfiable one,
+  and reject multipart ranges. `/api/runs/:id/trace` gained the same Range/ETag/HEAD behaviour
+  for local replay. Completed exports stream from `/api/render-jobs/:id/download` with
+  `Content-Disposition` and the stored checksum as `ETag`.
+- `apps/render-worker` claims jobs, heartbeats (learning about cancels), and verifies the `.mst`
+  bundle plus event sidecar in constant memory against the footer and combined checksum before
+  touching a browser. It probes H.264 through QSV → Media Foundation → libx264 with a real
+  30-frame encode, launches Playwright Chromium with D3D11/GPU flags, and receives frames over a
+  binary WebSocket with flow control and a per-frame byte cap. H.264 is the primary path; the
+  JPEG/MPEG-TS path remains the fallback. Temp files are confined to the job directory and
+  removed on every exit path, and the manifest, segments and export are written atomically.
+- Capture is segmented into 10 s chunks, each starting with a forced IDR and accompanied by a
+  `{firstFrame, frameCount, bytes, sha256, codecConfigHash, firstPts}` sidecar. A retry scans
+  segments, verifies continuity and parameter-set identity, and resumes at the first missing
+  frame; completed segments are never re-rendered. A memory monitor samples Node, Chromium and
+  FFmpeg RSS and aborts with `RESOURCE_MEMORY` instead of exhausting the machine.
+- `/render.html` validates the single-use token and the trace's content-derived `runId`, reads
+  snapshots through record-aligned Range windows, mounts the shared scene, evaluates the saved
+  `camera-system` timeline, composites the HUD, runs a 30-frame WebCodecs Annex-B self-test,
+  streams frames, reports progress, and honours cancel/backpressure. `/projects/:projectId/production`
+  queues DRAFT renders for a completed run, shows live stage/progress/logs over Socket.IO, lists
+  history with cancel and download, and links to the exported MP4.
+- `pnpm poc:segmentation` is the docs/08 §8.7.7 artifact; its measured results are recorded in
+  [`docs/benchmarks.md`](docs/benchmarks.md).
+
+**Verified**
+
+- Real 8-second race: 240 frames, 8.000 s, 1280×720 H.264 High/yuv420p, `h264_qsv` probe
+  30/30 frames, six-field `ffprobe` agreement, a clean full decode, and `moov` before `mdat`;
+  the downloaded file's SHA-256 matches the stored export checksum, and a ranged request returns
+  `206 Content-Range: bytes 0-99/…`.
+- Real 60-second race: 1800 frames and 60.000 s (17,755,276 bytes) across six 300-frame
+  segments. All six share one SPS/PPS hash (`a9f2f8a0…`), and the export decodes end to end
+  with zero FFmpeg errors. Memory stayed flat across the capture: Node 133–140 MB, Chromium
+  600–609 MB, page JS heap 7.5–8.1 MB.
+- Cancel during capture: the job became `CANCELLED`, the render page closed, the segments
+  directory was removed, and no capture Chromium or FFmpeg process remained.
+- Worker crash mid-capture: the job stayed `RENDERING` until the 30 s heartbeat cut-off, was
+  requeued as attempt 2, resumed from the completed segment at frame 300, and finished
+  `COMPLETED`; the orphaned Playwright browser exited with its control pipe.
+- The segmentation PoC encodes three 60-frame segments with three separate encoder instances
+  and one control instance: every segment remuxes and decodes alone (60 frames, 2.000 s), the
+  180-frame concatenation is 6.000 s with `moov` first, and concatenating segments 0+2 yields
+  exactly 120 frames and 4.000 s. Separate-instance SPS/PPS are identical, so Annex-B resume is
+  safe.
+- `pnpm test` passes with 26 files and 232 tests, including new worker tests for claim-response
+  normalisation and parameter-set hashing.
+
+**Deferred to Phase 8+**
+
+- Audio (music bed, cue mix, loudness), intro/outro/title composition, STANDARD/FINAL/SHORTS
+  end-to-end validation, thumbnail studio and YouTube upload. Phase 7 exports are video-only
+  DRAFT MP4s.
 
 ## Phase 6 status
 

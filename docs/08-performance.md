@@ -552,13 +552,15 @@ not assumed. The browser is never asked to hash a whole trace.
 reuses a successful verification only if size, mtime and checksum still match; otherwise it
 re-verifies. A checksum mismatch always fails the job.
 
-**Phase 5 status — deferred to Phase 7.** In Phase 5 the render worker does not exist yet.
-`GET /api/runs/:id/trace` and `GET /api/runs/:id/events/raw` serve the complete files over the
-unauthenticated, local-development API; they do not advertise `Accept-Ranges`, `ETag` or `HEAD`.
-The browser fetches both files once, verifies the footer and combined checksum (§8.5.6) and only
-then enables replay. This is an explicit, temporary deferral, not a relaxation of the contract:
-before Phase 7 rendering is enabled the trace endpoint **must** satisfy the following, including
-render-worker token authentication.
+**Phase 7 status — implemented.** `GET /api/internal/jobs/:id/trace` and
+`GET /api/internal/jobs/:id/events` are authenticated with the job's single-use page token
+(query `?token=` or the `x-render-token` header), advertise `Accept-Ranges`, set `ETag` to the
+trace checksum, answer `HEAD`, return `206` with one `Content-Range` (or `416` for an
+unsatisfiable range), honour `If-Range` and reject multipart ranges with `400`. The
+local-development `GET /api/runs/:id/trace` also serves `HEAD`, `ETag` and single ranges for
+replay. The render page requests record-aligned windows and aborts on a `200` response or an
+ETag mismatch; the worker independently verifies the complete bundle in constant memory before
+capture (Section 8.8).
 
 **Range contract.** `GET /api/runs/:id/trace`, authenticated with the job's single-use token as
 in Section 1.6, must:
@@ -967,8 +969,11 @@ Procedure:
 | Concatenated frame count or duration differs | The remux plan is rejected; fix or use the JPEG/TS path |
 | Pixel format is not 4:2:0 8-bit | H.264 path rejected for MP4; use JPEG fallback |
 
-The PoC is a test artifact, not application code; it is added in Phase 7 and is not claimed to
-have run yet.
+The PoC is a test artifact, not application code: `scripts/poc-segmentation.ts`
+(`pnpm poc:segmentation`) implements it. The measured run is recorded in
+[`docs/benchmarks.md`](benchmarks.md) §8.7.7; on the target machine separate-instance SPS/PPS
+are identical, every segment decodes alone, and the 180-frame and 120-frame concatenations have
+exact frame counts with `moov` before `mdat`.
 
 ## 8.8 Checkpoints and recovery
 

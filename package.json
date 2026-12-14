@@ -28,6 +28,7 @@
     "probe:ffmpeg": "tsx scripts/probe-ffmpeg.ts",
     "probe:webgl": "tsx scripts/probe-webgl.ts",
     "bench:sim": "tsx scripts/benchmark-sim.ts",
+    "poc:segmentation": "tsx scripts/poc-segmentation.ts",
     "check:disk": "tsx scripts/check-disk.ts"
   },
   "devDependencies": {
