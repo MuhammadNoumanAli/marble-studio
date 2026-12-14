@@ -1,4 +1,5 @@
 import type {
+  CameraAspect,
   GlbValidationReport,
   MarbleMaterial,
   ProjectStatus,
@@ -187,6 +188,17 @@ export interface RaceParticipantsSaveResult {
   participantCount: number;
   configHash: string;
   participants: RaceParticipantRecord[];
+}
+
+export interface CameraSequenceRecord {
+  id: string;
+  raceId: string;
+  projectId: string;
+  aspect: CameraAspect;
+  configJson: string;
+  configHash: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface TrackRecord {

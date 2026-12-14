@@ -180,6 +180,8 @@ Exit criteria
 
 ## Phase 6 — Camera system and cinematic presentation (~3–4 days)
 
+Status: **implemented** — pending acceptance review.
+
 Scope
 
 - Rigs: stadium, top-down, follow, marble tracking, finish line, cinematic, free.
@@ -187,12 +189,56 @@ Scope
 - Landscape 16:9 and vertical 9:16 framing guides; camera sequences saved with the race.
 - HUD overlays: labels, leaderboard, elimination banners (preview versions).
 
+Implemented
+
+- The pure `camera-system` package (Three math only) defines the seven rigs with preset poses and
+  evaluates `CameraSequenceV1` as a function of absolute seconds: end clamping, shot lookup,
+  easing, pose interpolation and optional smooth transitions blended from the previous shot's
+  end pose. Projection/framing helpers share a perspective camera, so tests sample the anchor in
+  the 16:9 and 9:16 frames without a browser.
+- The timeline model in `shared-types` stores ordered shots (id, name, rig, duration 0.5–60 s,
+  easing, cut/smooth transition, from→to poses), pose anchors (`field`, `start`, `finish`,
+  `leader`, `marble` with seed), yaw/pitch/distance/zoom/FOV/target offset, aspect and overlay
+  toggles. The same strict Zod schema validates in the browser and the API: unique shot ids,
+  1–40 shots, and a marble anchor requires a seed.
+- The default sequence is a six-shot tour (stadium 5 s → top-down 4 s → follow 6 s → marble
+  tracking 4 s → finish line 5 s → cinematic 5 s, 29 s total) with short smooth transitions.
+- One sequence is stored per race through `GET/PUT/DELETE /api/races/:id/camera` (Prisma
+  `CameraSequence`, canonical JSON plus SHA-256 config hash, upsert on save). `GET` returns 404
+  until a sequence exists.
+- `/projects/:projectId/cameras` is the editor: race and run pickers, live preview over the
+  stored trace using the same evaluator the Phase 7 render runtime will use, 16:9/9:16 switch,
+  timeline blocks, shot add/remove/reorder, an inspector for every pose field, overlay toggles,
+  scrub/play and 0.25–2× slow motion. The follow/leader anchor tracks the highest active marble
+  in the interpolated frame, so the camera and HUD leaderboard agree.
+- Race Day's project card opens the editor; replay sampling helpers are shared by the replay and
+  camera pages.
+
+Verified
+
+- Unit: schema defaults, limits and unknown keys; sequence duration and clamping; easing
+  monotonicity; deterministic repeated evaluation; anchor midpoint/interpolation/resolution and
+  fallback; the smooth-transition boundary; every rig finite; vertical framing of all six
+  default shots at four sampled timestamps; projection handling behind the camera; track anchor
+  derivation.
+- API integration: 404 before save, canonical JSON and hash equality, idempotent re-save, changed
+  hash after an edit, deep-equality GET, rejection of invalid sequences (marble anchor without a
+  seed, zero shots) with 400, and DELETE followed by 404.
+- Playwright: creates a real race and trace, opens the editor with the default tour, switches to
+  vertical, edits the first shot (duration and rig), saves, verifies the stored document and
+  hash, reloads and confirms the same document renders again, then plays the preview.
+
 Exit criteria
 
 - Camera evaluation is deterministic and shared by preview and render page.
 - A sequence with at least six shots previews smoothly; vertical framing never clips the main
   subject at sampled timestamps.
 - Timeline save/load round-trips exactly.
+
+Not included
+
+- Frame capture, encoding and overlay compositing belong to Phase 7; the editor previews HUD
+  elements as DOM overlays rather than composited footage.
 
 ## Phase 7 — Offline render worker and frame capture (~4–6 days)
 

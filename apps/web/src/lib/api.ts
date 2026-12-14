@@ -1,4 +1,5 @@
 import type {
+  CameraSequenceV1,
   GlbUpload,
   ProjectCreate,
   ProjectUpdate,
@@ -12,6 +13,7 @@ import type {
 import type {
   ApiErrorDetail,
   AppSettings,
+  CameraSequenceRecord,
   DashboardSummary,
   GlbUploadResult,
   HealthResponse,
@@ -150,6 +152,16 @@ export const api = {
         body: JSON.stringify(input),
       }),
     remove: (id: string) => request<{ id: string }>(`/tracks/${id}`, { method: "DELETE" }),
+  },
+  cameras: {
+    get: (raceId: string) => request<CameraSequenceRecord>(`/races/${raceId}/camera`),
+    save: (raceId: string, config: CameraSequenceV1) =>
+      request<CameraSequenceRecord>(`/races/${raceId}/camera`, {
+        method: "PUT",
+        body: JSON.stringify({ config }),
+      }),
+    remove: (raceId: string) =>
+      request<{ raceId: string }>(`/races/${raceId}/camera`, { method: "DELETE" }),
   },
   media: {
     uploadGlb: (projectId: string, input: GlbUpload) =>

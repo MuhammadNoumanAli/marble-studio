@@ -10,7 +10,9 @@ types, the data-driven obstacle library, shared preview/physics geometry, and va
 model import. Phase 5 adds the deterministic race engine: all five modes with real multi-round
 and tournament execution, a trace-timeline countdown, sensor-driven elimination and finish
 detection, persisted runs and heats, a checksummed MST1 trace replay and the Race Day results
-screens.
+screens. Phase 6 adds the camera system: seven rigs, an eased shot timeline with cut/smooth
+transitions, 16:9 and 9:16 framing, a persisted per-race camera sequence and a live HUD preview
+over the stored trace.
 
 The architecture package lives in [`docs/`](docs/). Scope comes from
 [`docs/07-roadmap.md`](docs/07-roadmap.md); measured results live in
@@ -88,20 +90,64 @@ while `pnpm dev` is active and never touches the development database.
 ## Layout
 
 ```
-apps/web            React 19 + Vite 7 SPA; /simulation, /flags and project-scoped designer, track builder, Race Day and replay
+apps/web            React 19 + Vite 7 SPA; /simulation, /flags and project-scoped designer, track builder, Race Day, replay and cameras
 apps/api            NestJS 12 (ESM) REST API + Socket.IO gateway + Prisma 7
-packages/shared-types    Zod schemas, enums, canonical JSON/hash, arena, countries, track geometry and GLB validation
+packages/shared-types    Zod schemas, enums, canonical JSON/hash, arena, countries, track geometry, camera timelines and GLB validation
 packages/simulation-core Seeded sfc32 PRNG, fixed 1/60 s clock, snapshots, slerp interpolation, MST1 trace writer/reader and checksums
 packages/race-engine    Heat state machine, series/tournament execution, events, templates and standings
+packages/camera-system  Rig presets, eased shot timeline evaluation, anchor resolution and 16:9/9:16 framing (Three math only)
 packages/physics-engine  Rapier 0.21 world, demo arena, deterministic marble bodies and track colliders
 packages/three-engine    WebGL2 renderer, quality presets, instanced marbles, flag atlas, materials, track preview
 packages/obstacle-library  Thirteen data-driven obstacle definitions, colliders, motion and metadata
 packages/ui         Theme tokens and shadcn-style primitives
 assets/flags        Generated 512×288 flag PNGs and LICENSES.txt (public-domain sources)
 scripts             probes, benchmarks, disk check, country/flag generation and validation
-tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder, race-day and WebGL tests
+tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder, race-day, cameras and WebGL tests
 storage             Runtime data (database, traces, renders, exports); git-ignored
 ```
+
+## Phase 6 status
+
+**Implemented**
+
+- `camera-system` is a pure package (Three math only) that ships seven rigs — stadium,
+  top-down, follow, marble tracking, finish line, cinematic and free — with preset poses and
+  labels, and a six-shot default tour (stadium → top-down → follow → marble tracking → finish
+  line → cinematic, 29 s total).
+- Camera evaluation is a function of absolute seconds, not frame counters: shots clamp at the
+  sequence ends, play in order with per-shot easing (`linear`, `ease-in`, `ease-out`,
+  `ease-in-out`, `smoothstep`), interpolate from→to yaw/pitch/distance/zoom/FOV/target offset,
+  and `smooth` transitions blend from the previous shot's end pose over `transitionSec`.
+- Poses anchor to the field, start gate, finish line, current leader or a specific marble.
+  Projection/framing helpers use a shared perspective camera, so an anchor stays inside the
+  frame in both 16:9 (1920×1080) and 9:16 (1080×1920); aspect only changes the projection.
+- `CameraSequenceV1` is validated by one strict Zod schema in the browser and the API: 1–40
+  shots with unique ids, duration 0.5–60 s, and a marble anchor requires a seed index. One
+  sequence is stored per race (`CameraSequence`, canonical JSON plus SHA-256 config hash) via
+  `GET/PUT/DELETE /api/races/:id/camera`; GET returns 404 until a sequence is saved.
+- `/projects/:projectId/cameras` is the editor: race/run pickers, a live preview over the stored
+  trace that uses the same evaluator the Phase 7 render runtime will consume, 16:9/9:16 switch,
+  timeline blocks, shot add/remove/reorder, a full pose inspector, title/leaderboard/elimination
+  overlay toggles, scrub/play and 0.25–2× slow motion. The leader/follow anchor tracks the
+  highest active marble in the interpolated frame, matching the HUD leaderboard.
+
+**Verified**
+
+- Camera unit tests cover duration and clamping, easing monotonicity, deterministic repeated
+  evaluation, anchor midpoint/interpolation/resolution and fallback, the smooth-transition
+  boundary, all seven rigs producing finite frames, vertical framing of every default shot at
+  sampled timestamps, projection behind the camera and track anchor derivation.
+- API integration tests verify 404 before save, canonical JSON/hash equality, idempotent
+  re-save, a changed hash after edit, deep-equality GET, 400 for invalid sequences, and DELETE
+  followed by 404.
+- The Playwright camera spec builds a real race and trace, opens the default six-shot tour,
+  switches to vertical framing, edits shot 1, saves, checks the stored document and hash,
+  reloads and confirms the same document renders again, then plays the preview.
+
+**Deferred to Phase 7**
+
+- Frame capture, encoding and composited overlays. The editor previews HUD elements as DOM
+  overlays; the render worker will consume the same `camera-system` evaluator.
 
 ## Phase 5 status
 
@@ -178,8 +224,8 @@ storage             Runtime data (database, traces, renders, exports); git-ignor
 
 **Still unsupported**
 
-- Camera systems, camera timelines, video capture/rendering, audio, thumbnails and YouTube
-  publishing (Phases 6–10), and series rosters above 32 participants.
+- Video capture/rendering, audio, thumbnails and YouTube publishing (Phases 7–10), and series
+  rosters above 32 participants.
 
 ## Phase 4 status
 
@@ -208,8 +254,8 @@ storage             Runtime data (database, traces, renders, exports); git-ignor
   simulation-time motion, unknown keys, custom registry definition), API integration tests for
   valid/unknown configs and GLB upload/download, and a Playwright builder spec that edits,
   rejects an invalid GLB, saves, reloads and verifies the database document.
-- Not included yet: race rules/templates, cameras, obstacle presets beyond the library, video
-  capture, thumbnails and YouTube.
+- Not included yet: race rules/templates, obstacle presets beyond the library, video capture,
+  thumbnails and YouTube.
 
 ## Phase 3 status
 
@@ -242,7 +288,7 @@ check:flags` (also part of `pnpm test`) fails if a catalog flag is missing, has 
 - Implementation choices recorded in the docs: `svg-country-flags` supplies the native flag
   aspects, marble presets use clearcoat instead of transmission, and atlas slots follow catalog
   order in the Flag Lab and `seedIndex` order in races (docs/08 §8.3.1, §8.3.3).
-- Not included yet: race rules/templates, cameras, video capture, thumbnails and YouTube.
+- Not included yet: race rules/templates, video capture, thumbnails and YouTube.
   `ffprobe.exe` is still missing next to `ffmpeg.exe`; install it before Phase 7.
 
 ## Phase 2 status
@@ -264,7 +310,7 @@ check:flags` (also part of `pnpm test`) fails if a catalog flag is missing, has 
 - Deliberate deviation from the docs, to review: antialiasing uses the browser default MSAA via
   `antialias: true` for Medium/High rather than the explicit FXAA / measured 2× choice in
   `docs/08` §8.2.1.
-- Not included yet: race rules, cameras, video capture, thumbnails and YouTube.
+- Not included yet: race rules, video capture, thumbnails and YouTube.
   `ffprobe.exe` is still missing next to `ffmpeg.exe`; install it before Phase 7.
 
 See [`docs/06-installation.md`](docs/06-installation.md) for the full installation and

@@ -73,9 +73,12 @@ const modules: ProjectModule[] = [
   {
     title: "Camera System",
     phase: "Phase 6",
-    description: "Rig presets, keyframes and landscape or vertical framing.",
+    description:
+      "Six-shot timelines, rig presets, deterministic evaluation and 16:9 or 9:16 framing.",
     icon: Camera,
     to: "cameras",
+    available: true,
+    action: "Open cameras",
   },
   {
     title: "Video Production",
@@ -222,8 +225,9 @@ export function ProjectDetailPage() {
           <CardDescription>
             Races and their participant snapshots persist through the Race Designer, track layouts
             persist through the Track Builder, and Race Day runs them at a fixed 60 Hz and stores
-            the trace plus final standings. Camera and render screens are added in their roadmap
-            phases; their cards above explain what is missing instead of showing mock controls.
+            the trace plus final standings. Camera timelines are saved per race and preview the
+            stored trace; render and publishing screens are added in their roadmap phases and
+            explain what is missing instead of showing mock controls.
           </CardDescription>
         </CardHeader>
       </Card>

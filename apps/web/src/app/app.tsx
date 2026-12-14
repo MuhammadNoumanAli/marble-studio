@@ -45,6 +45,12 @@ const RaceReplayPage = lazy(() =>
   })),
 );
 
+const CameraPage = lazy(() =>
+  import("@/features/cameras/camera-page").then((module) => ({
+    default: module.CameraPage,
+  })),
+);
+
 export function App() {
   return (
     <AppErrorBoundary>
@@ -103,7 +109,11 @@ export function App() {
           />
           <Route
             path="projects/:projectId/cameras"
-            element={<NotAvailablePage title="Camera System" phase="6" />}
+            element={
+              <Suspense fallback={<Skeleton className="h-96 w-full" />}>
+                <CameraPage />
+              </Suspense>
+            }
           />
           <Route
             path="projects/:projectId/production"

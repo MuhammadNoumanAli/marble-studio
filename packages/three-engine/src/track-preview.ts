@@ -202,6 +202,21 @@ export class TrackPreviewScene {
     this.updateCamera();
   }
 
+  /**
+   * Applies an explicit camera pose from the shared camera timeline. This
+   * bypasses the orbit controller, so a timeline preview and the render
+   * runtime can drive the same scene without pointer input.
+   */
+  setCameraPose(position: Vec3, target: Vec3, fovDeg: number): void {
+    this.camera.position.set(position.x, position.y, position.z);
+    this.camera.up.set(0, 1, 0);
+    this.camera.lookAt(target.x, target.y, target.z);
+    if (this.camera.fov !== fovDeg) {
+      this.camera.fov = fovDeg;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
   resetView(): void {
     this.orbit.yaw = cameraStart.yaw;
     this.orbit.pitch = cameraStart.pitch;

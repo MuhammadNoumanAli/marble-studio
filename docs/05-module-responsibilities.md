@@ -132,13 +132,23 @@ Owns the race **configuration**, not the race **rules implementation**.
 
 ## I. Camera System
 
-- Rigs: stadium, top-down, follow, marble tracking, finish line, cinematic, free.
-- Timeline: keyframes, shot types, easing, transitions, zoom; landscape and vertical presets.
-- Slow-motion replay by evaluating camera and trace at a scaled rate.
-- Deterministic evaluation: the same timeline and time produce the same camera transform in
-  preview and render.
-- Acceptance: timeline editor previews without stepping physics; render output shows the same
-  framing as preview at sampled timestamps.
+- Rigs: stadium, top-down, follow, marble tracking, finish line, cinematic, free. Each rig ships
+  a preset pose, and every shot interpolates from→to poses (yaw, pitch, distance, zoom, FOV,
+  target offset) anchored to the field, start, finish, current leader or a specific marble.
+- Timeline: ordered shots with per-shot duration, easing (`linear`, `ease-in`, `ease-out`,
+  `ease-in-out`, `smoothstep`) and cut/smooth transitions that blend from the previous shot's
+  end pose. Landscape 16:9 and vertical 9:16 presets change only the projection, never the
+  timeline.
+- Evaluation lives in the pure `camera-system` package and is a function of absolute seconds,
+  not frame counters: preview and the future render runtime share one evaluator, so the same
+  sequence and time produce the same camera transform.
+- Slow-motion replay evaluates the camera and the trace at a scaled rate; HUD previews include
+  title, live leaderboard and elimination banners.
+- One `CameraSequenceV1` is stored per race (canonical JSON plus SHA-256 config hash) and
+  round-trips exactly through `GET/PUT/DELETE /api/races/:id/camera`.
+- Acceptance: a six-shot default tour previews over a stored trace; vertical framing keeps the
+  anchor inside the frame at sampled timestamps; save/load returns a byte-identical canonical
+  document.
 
 ## J. Video Production
 

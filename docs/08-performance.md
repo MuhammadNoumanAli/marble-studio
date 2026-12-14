@@ -517,10 +517,11 @@ Timing rules:
 - An event at tick `e` occurs at `e/60` s. It is visible from output frame
   `min(floor(e·fps/60), F−1)` onward and its audio cue starts at sample
   `round(e/60·48000)`. Video overlays and the audio mix consume the same event-to-time table.
-- The camera timeline is evaluated at `t_i` seconds, not at a frame counter, so preview and
-  render agree and a resume is exact.
+- The camera timeline is evaluated at `t_i` seconds, not at a frame counter, by the shared
+  `camera-system` evaluator (`evaluateCamera`), so preview and render agree and a resume is
+  exact. Marble anchors feed interpolated transforms at the same `t_i`.
 - A 1080×1920 Shorts at 60 FPS uses identical timing math; portrait changes the canvas and
-  camera aspect only.
+  camera aspect only, and the camera anchors are framed against the vertical projection.
 - On resume from frame `f`, recompute `τ_f` from `f` and `fps`, seek to snapshot `floor(τ_f/q)`
   and optionally load one earlier snapshot for interpolation. No state is carried across the
   crash. The first resumed frame is verified to have PTS `round(f·1e6/fps)`.
