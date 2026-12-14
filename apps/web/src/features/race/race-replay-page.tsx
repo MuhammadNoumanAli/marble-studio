@@ -18,6 +18,7 @@ import {
 } from "@marble-studio/ui";
 import { getCountry, MIN_RACE_PARTICIPANTS, type TrackConfigV1 } from "@marble-studio/shared-types";
 import type { RaceStanding, SeriesHeatResult } from "@marble-studio/race-engine";
+import { rankLiveBoard } from "@marble-studio/race-engine";
 import {
   interpolateTransforms,
   verifyTraceBundle,
@@ -556,35 +557,24 @@ export function RaceReplayPage() {
     const frameIndex = trace
       ? Math.min(trace.snapshotCount - 1, Math.floor(tickNow / interval))
       : 0;
-    return standings
-      .filter((standing) => !allowed || allowed.has(standing.participantId))
-      .map((standing) => {
-        const eliminated = standing.eliminatedTick !== null && tickNow >= standing.eliminatedTick;
-        const finished = standing.finishedTick !== null && tickNow >= standing.finishedTick;
-        const y =
-          trace && trace.marbleCount > 0 && !eliminated && !finished
-            ? (trace.frames[(frameIndex * trace.marbleCount + standing.seedIndex) * 7 + 1] ?? null)
-            : null;
-        return { standing, eliminated, finished, y };
-      })
-      .sort((left, right) => {
-        const rank = (row: { eliminated: boolean; finished: boolean }): number =>
-          row.finished ? 0 : row.eliminated ? 2 : 1;
-        const byRank = rank(left) - rank(right);
-        if (byRank !== 0) {
-          return byRank;
-        }
-        if (left.finished && right.finished) {
-          return (left.standing.finishedTick ?? 0) - (right.standing.finishedTick ?? 0);
-        }
-        if (!left.eliminated && !right.eliminated) {
-          return (right.y ?? -Infinity) - (left.y ?? -Infinity);
-        }
-        if (left.eliminated && right.eliminated) {
-          return (left.standing.eliminatedTick ?? 0) - (right.standing.eliminatedTick ?? 0);
-        }
-        return left.standing.seedIndex - right.standing.seedIndex;
-      });
+    // Once the heat ends, official placement is authoritative; the shared
+    // ranking helper keeps the live board from inverting the final standings.
+    const heatEnd = currentHeat ? currentHeat.endTick : Math.max(0, result.durationTicks - 1);
+    return rankLiveBoard(
+      standings
+        .filter((standing) => !allowed || allowed.has(standing.participantId))
+        .map((standing) => {
+          const eliminated = standing.eliminatedTick !== null && tickNow >= standing.eliminatedTick;
+          const finished = standing.finishedTick !== null && tickNow >= standing.finishedTick;
+          const y =
+            trace && trace.marbleCount > 0 && !eliminated && !finished
+              ? (trace.frames[(frameIndex * trace.marbleCount + standing.seedIndex) * 7 + 1] ??
+                null)
+              : null;
+          return { standing, eliminated, finished, y };
+        }),
+      tickNow >= heatEnd,
+    );
   }, [result, currentHeat, trace, tickNow]);
 
   const visibleEvents = useMemo(() => {
@@ -1100,7 +1090,8 @@ export function RaceReplayPage() {
                   <CardTitle className="text-base">Series heats</CardTitle>
                   <CardDescription>
                     {result.series.roundsExecuted} rounds · {result.series.heatCount} heats · one
-                    winner advances from every heat.
+                    representative advances from every heat (the last-eliminated marble if all
+                    fall).
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="overflow-x-auto">
@@ -1168,7 +1159,8 @@ export function RaceReplayPage() {
                   {currentHeat ? `Round ${currentHeat.round} leaderboard` : "Live leaderboard"}
                 </CardTitle>
                 <CardDescription>
-                  Finished marbles first, then active marbles by height, then eliminations.
+                  Finished first, then racing marbles by height, then eliminations (latest first).
+                  Once the heat ends the board shows official placement.
                 </CardDescription>
               </CardHeader>
               <CardContent className="max-h-96 space-y-1 overflow-y-auto pr-1">

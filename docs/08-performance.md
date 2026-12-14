@@ -594,9 +594,11 @@ manifest checksum.
 
 ### 8.5.11 Series traces (MULTI_ROUND and TOURNAMENT)
 
-Multi-round and tournament runs execute every configured heat and store them in one bundle with
-a single continuous global tick timeline. A series is not a plan: each heat is simulated, and its
-result, advancement and trace range are persisted.
+Multi-round and tournament runs execute and persist every heat they schedule — no planned heat
+is skipped — in one bundle with a single continuous global tick timeline. A series is not a
+plan: each heat is simulated, and its result, advancement and trace range are persisted.
+`MULTI_ROUND` keeps running rounds until one survivor remains or the configured round budget is
+exhausted, so it never schedules a one-marble heat and a small field may finish early.
 
 - **Roster slots.** `marbleCount` is the full roster. Slots are ordered by `seedIndex` ascending
   and are stable for the whole bundle; the metadata participant table records
@@ -618,11 +620,17 @@ result, advancement and trace range are persisted.
   the final heat's end. A bye is executed as a real heat over one marble so every heat has a
   trace range and a persisted result.
 - **Advancement.** `MULTI_ROUND` runs one heat per round over the survivors and advances the top
-  `ceil(n/2)`; the final round advances exactly one winner. `TOURNAMENT` deals survivors into
-  heats of at most `tournamentHeatSize` (default 8) in snake order and advances exactly one
-  winner per heat; byes and odd counts are handled by real single-marble heats. No participant
-  can appear twice in a round or advance twice. Final standings come from the executed heats:
-  champion = final heat winner, then final-heat placement, then latest round, placement and seed.
+  `ceil(n/2)`; the final configured round advances exactly one winner, and the series stops as
+  soon as one survivor remains, so a field smaller than the round budget finishes early without
+  a one-marble heat. `TOURNAMENT` deals survivors into heats of at most `tournamentHeatSize`
+  (default 8) in snake order and advances exactly one participant per heat: the heat winner, or,
+  when every marble in the heat fell (`ELIMINATED_ALL`, no winner), the top of the heat's
+  documented placement order (the last-eliminated marble). The heat result keeps `winner: null`
+  and the `series.heat.end` event records `advanceReason: "ALL_ELIMINATED"`, so no fabricated
+  winner is ever reported. Byes and odd counts are handled by real single-marble heats. No
+  participant can appear twice in a round or advance twice. Final standings come from the
+  executed heats: champion = final heat winner (null when the final heat ended with every marble
+  eliminated), then final-heat placement, then latest round, placement and seed.
 - **Size limit.** A series run supports at most 32 participants (API-enforced) so a full
   tournament trace remains bounded; single-heat modes keep the existing 100-marble limit.
 - **Verification.** The combined checksum and footer rules in §8.5.6 are identical; verification
@@ -1275,22 +1283,20 @@ document; it defines the contract.
 
 ## 8.16 Documents that require a later, separate update
 
-These were not edited during this audit because the task limited changes to Section 8. Each is a
-known inconsistency, not a hidden one:
+Each is a known inconsistency, not a hidden one. Section 1.6 now defers to the §8.5 contract
+and is no longer listed here.
 
-1. **Section 1.6** still shows the compact trace header (`dtSeconds` f32, `frameCount`). It must
-   be replaced by the 8.5 layout; 8.5 already declares itself authoritative.
-2. **Section 1 flow C step 6** and **Section 2.4** describe FFmpeg as encoding and assume
+1. **Section 1 flow C step 6** and **Section 2.4** describe FFmpeg as encoding and assume
    Annex-B. The H.264 path only remuxes (`-c:v copy`); FFmpeg encodes on the JPEG path. Both
    sections should point to 8.7.1 and 8.7.3 for the configured/verified behavior.
-3. **Section 4** `SimulationRun.traceBytes` and `VideoExport.bytes` are `Int`. The trace cap keeps
+2. **Section 4** `SimulationRun.traceBytes` and `VideoExport.bytes` are `Int`. The trace cap keeps
    the first in range, but a 60-minute 1080p60 export (~5.4 GB) overflows the second. A `BigInt`
    migration is a **release blocker** for long-form 1080p60, not an optional cleanup.
    `SimulationRun` also lacks a distinct `CORRUPT` status, so failures currently use `FAILED`
    plus an error code.
-4. **Section 6** `.env.example` must add the keys in 8.15 when the worker phase starts.
-5. **Section 3** does not list the 8.7.7 segmentation PoC test; it belongs under `tests/e2e/` or
+3. **Section 6** `.env.example` must add the keys in 8.15 when the worker phase starts.
+4. **Section 3** does not list the 8.7.7 segmentation PoC test; it belongs under `tests/e2e/` or
    `scripts/` in Phase 7.
-6. **Section 1.8** retry rule (3 attempts) is referenced, not changed.
+5. **Section 1.8** retry rule (3 attempts) is referenced, not changed.
 
 No other document was modified.

@@ -111,11 +111,15 @@ storage             Runtime data (database, traces, renders, exports); git-ignor
   `LAST_STANDING`, `FINISH_LINE`, `MULTI_ROUND`, `SURVIVAL` and `TOURNAMENT` share one heat state
   machine, countdown/start/elimination/finish/winner/celebration events, and deterministic
   tie-breaks (deepest fall first, then seed index; finishes by arrival order; survivors by seed).
-- Multi-round and tournament are executed, not just planned. `MULTI_ROUND` runs every round,
-  keeps the top `ceil(n/2)` (one winner in the final round) and persists each heat; `TOURNAMENT`
-  snake-splits into `tournamentHeatSize` heats (default 8), advances one winner per heat and runs
-  byes as real 1-marble heats. Participant identity and original `seedIndex` survive every round;
-  heat seeds derive from `(seed, round, heat)` through BigInt; the supported series limit is 32.
+- Multi-round and tournament are executed, not just planned. `MULTI_ROUND` rounds run until one
+  survivor remains (the champion) or the configured budget is exhausted, so a small field can
+  finish early and a one-marble heat is never scheduled; each round keeps the top `ceil(n/2)`
+  (the final executed round advances exactly one winner) and persists each heat. `TOURNAMENT`
+  snake-splits into `tournamentHeatSize` heats (default 8), advances exactly one representative
+  per heat (the last-eliminated marble if every marble in the heat fell, with no fabricated
+  winner) and runs byes as real 1-marble heats. Participant identity and original `seedIndex`
+  survive every round; heat seeds derive from `(seed, round, heat)` through BigInt; the
+  supported series limit is 32.
 - The countdown is a real gate in the simulation timeline: physics poses stay frozen for
   `countdownTicks`, `race.countdown`/`race.start` fire on the correct ticks, and the trace plus
   replay show the same countdown at 0 s and 3 s regardless of frame rate.
@@ -139,8 +143,9 @@ storage             Runtime data (database, traces, renders, exports); git-ignor
 - `/projects/:projectId/races` is Race Day: choose a saved track per race, simulate, then open the
   replay. The replay renders the persisted trace with instanced marbles, slerp interpolation,
   hidden marbles after elimination/finish (and non-participants between heats), play/pause/scrub/
-  speed controls, per-heat countdown, a live leaderboard, the event feed, a series heat table,
-  champion label, winner card and final standings.
+  speed controls, per-heat countdown, a live leaderboard that matches final placement once a
+  heat ends, the event feed, a series heat table, champion label, winner card and final
+  standings.
 - Elimination sensors and finish-line overlaps come from Rapier collision events; the engine
   ignores elimination input in `NONE` mode and honors `ZONE_ONLY`.
 - A committed test proves an obstacle interaction changes the marble trajectory or the result;
@@ -153,10 +158,12 @@ storage             Runtime data (database, traces, renders, exports); git-ignor
   real exit codes; exact counts are listed in the Phase 5 acceptance report.
 - Unit suites cover heat ordering, duplicate prevention, finish detection, completion, duration
   clamp, timeout ordering, countdown gating (0 s and 3 s), series advancement, duplicate
-  advancement, byes/odd groups, tie-breaks, bracket sizes, champion consistency, trace
-  header/footer, checksum verification, truncated/corrupted traces, unsupported versions and
-  participant/snapshot integrity. API integration covers finish-line and elimination-zone races,
-  multi-round/tournament persistence, run reuse/force, concurrent simulation and GLB rejection.
+  advancement, byes/odd groups, tie-breaks, bracket sizes, champion consistency, tournament
+  all-fall advancement, live-board ordering, trace header/footer, checksum verification,
+  truncated/corrupted traces, unsupported versions and participant/snapshot integrity. API
+  integration covers finish-line and elimination-zone races, multi-round/tournament persistence,
+  small multi-round convergence, run reuse/force, concurrent simulation, forced-failure cleanup
+  with a READY restore and GLB rejection.
 - The Playwright race-day spec exercises all three workflows (single race with 3 s countdown,
   10→5→3 multi-round, 5-participant tournament with byes and champion) and recomputes the trace
   footer and combined checksums in the browser.

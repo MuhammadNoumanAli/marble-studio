@@ -24,6 +24,7 @@ import {
   planMultiRoundHeat,
   planTournamentHeats,
   resolveRaceRules,
+  tournamentAdvance,
   type RaceEvent,
   type RaceParticipantIdentity,
   type RaceResult,
@@ -44,6 +45,7 @@ import {
 } from "@marble-studio/simulation-core";
 import type { RaceSimulate } from "@marble-studio/shared-types";
 import { PrismaService } from "../../prisma/prisma.service.js";
+import { parseStoredIdArray, parseStoredJson } from "./stored-json.js";
 
 /**
  * Series modes keep every roster slot in one trace, so the trace width grows
@@ -197,15 +199,6 @@ function seedToBigInt(seed: string): bigint {
     hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
   }
   return hash;
-}
-
-function parseJsonArray(value: string): unknown[] {
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
 }
 
 @Injectable()
@@ -809,24 +802,6 @@ export class SimulationService {
 
         const result = heat.result();
         const endTick = startTick + result.frameCount - 1;
-        if (seriesMode) {
-          const winnerIndex = result.winner
-            ? (rosterIndexById.get(result.winner.participantId) ?? null)
-            : null;
-          const advanced = winnerIndex === null ? [] : [roster[winnerIndex]!.participantId];
-          events.push({
-            tick: endTick,
-            type: "series.heat.end",
-            round,
-            data: {
-              round,
-              heat: heatIndex,
-              bye,
-              winnerId: result.winner?.participantId ?? null,
-              advancedParticipantIds: advanced,
-            },
-          });
-        }
         return {
           round,
           heat: heatIndex,
@@ -839,6 +814,35 @@ export class SimulationService {
       } finally {
         physics.dispose();
       }
+    };
+
+    /**
+     * Records the closing series event of one heat. The caller passes the exact
+     * advancement decision, so the trace event, the persisted heat row and the
+     * bracket always agree — including an all-fall heat that advances a
+     * representative without reporting a winner.
+     */
+    const recordHeatEnd = (
+      executed: ExecutedHeat,
+      advanced: readonly number[],
+      advanceReason: "WINNER" | "ALL_ELIMINATED" | "NONE",
+    ): void => {
+      if (!seriesMode) {
+        return;
+      }
+      events.push({
+        tick: executed.endTick,
+        type: "series.heat.end",
+        round: executed.round,
+        data: {
+          round: executed.round,
+          heat: executed.heat,
+          bye: executed.bye,
+          winnerId: executed.result.winner?.participantId ?? null,
+          advancedParticipantIds: advanced.map((index) => roster[index]!.participantId),
+          advanceReason,
+        },
+      });
     };
 
     const placementIndexes = (result: RaceResult): number[] => {
@@ -872,6 +876,12 @@ export class SimulationService {
         : [];
       heats.push(toOutcome(executed, advanced));
     } else if (input.rules.mode === "MULTI_ROUND") {
+      // Convergence policy: a round runs only while at least two marbles remain,
+      // so the series never schedules a single-marble heat. Rounds continue
+      // until one survivor is left (the champion) or the configured round count
+      // is exhausted, so a small field can finish before its round budget. A
+      // round where every marble falls has no qualifiers and ends the series
+      // without a champion rather than inventing one.
       let survivors = indexes;
       let round = 1;
       while (round <= input.rules.rounds && survivors.length > 1) {
@@ -879,13 +889,12 @@ export class SimulationService {
         const executed = await runHeat(plan.round, plan.heat, plan.participantIndices, false);
         const placement = placementIndexes(executed.result);
         const isFinalRound = round >= input.rules.rounds;
-        const advanced = isFinalRound
-          ? executed.result.winner
+        const advanced = executed.result.winner
+          ? isFinalRound
             ? [placement[0]!]
-            : []
-          : executed.result.winner
-            ? multiRoundSurvivors(placement)
-            : [];
+            : multiRoundSurvivors(placement)
+          : [];
+        recordHeatEnd(executed, advanced, executed.result.winner ? "WINNER" : "ALL_ELIMINATED");
         heats.push(toOutcome(executed, advanced));
         if (isFinalRound || executed.result.winner === null) {
           break;
@@ -919,15 +928,20 @@ export class SimulationService {
           }
           const bye = plan.participantIndices.length === 1;
           const executed = await runHeat(round, plan.heat, plan.participantIndices, bye);
-          const placement = placementIndexes(executed.result);
-          const winnerIndex = placement[0];
+          // A heat with no winner (every marble fell) still advances exactly one
+          // representative: tournamentAdvance picks the top of the documented
+          // placement order and flags the all-fall, so the bracket cannot stall
+          // and the heat result never reports a fabricated winner.
+          const advance = tournamentAdvance(executed.result);
+          const winnerIndex = rosterIndexById.get(advance.participantId);
           if (winnerIndex === undefined) {
-            throw new Error(`Tournament heat ${round}.${plan.heat} produced no placement`);
+            throw new Error(`Tournament advance ${advance.participantId} is not in the roster`);
           }
           if (next.includes(winnerIndex)) {
             throw new Error("A tournament round advanced the same participant twice");
           }
           next.push(winnerIndex);
+          recordHeatEnd(executed, [winnerIndex], advance.allFell ? "ALL_ELIMINATED" : "WINNER");
           heats.push(toOutcome(executed, [winnerIndex]));
         }
         if (next.length >= survivors.length) {
@@ -1063,6 +1077,11 @@ export class SimulationService {
       return false;
     }
     try {
+      // A completed run is only reusable when its stored payload still parses;
+      // corruption falls through to a fresh simulation instead of serving it.
+      if (run.resultJson) {
+        parseStoredJson<StoredRunResult>(run.resultJson, `result for run ${run.id}`);
+      }
       const [mst, events] = await Promise.all([
         readFile(this.absolutePath(run.tracePath)),
         readFile(this.absolutePath(run.eventsPath)),
@@ -1078,6 +1097,7 @@ export class SimulationService {
   }
 
   private presentHeat(heat: HeatRow) {
+    const label = `heat ${heat.round}.${heat.heatIndex} of run ${heat.runId}`;
     return {
       id: heat.id,
       runId: heat.runId,
@@ -1085,12 +1105,15 @@ export class SimulationService {
       heat: heat.heatIndex,
       bye: heat.bye,
       status: heat.status,
-      participantIds: parseJsonArray(heat.participantIdsJson),
-      advancedParticipantIds: parseJsonArray(heat.advancedParticipantIdsJson),
+      participantIds: parseStoredIdArray(heat.participantIdsJson, `participant list for ${label}`),
+      advancedParticipantIds: parseStoredIdArray(
+        heat.advancedParticipantIdsJson,
+        `advancement list for ${label}`,
+      ),
       startTick: heat.startTick,
       endTick: heat.endTick,
       countdownTicks: heat.countdownTicks,
-      result: JSON.parse(heat.resultJson) as RaceResult,
+      result: parseStoredJson<RaceResult>(heat.resultJson, `result for ${label}`),
       createdAt: heat.createdAt,
     };
   }
@@ -1117,7 +1140,9 @@ export class SimulationService {
       eventsFileUrl: `/api/runs/${run.id}/events/raw`,
       heatsUrl: `/api/runs/${run.id}/heats`,
       track: track ? { id: track.id, name: track.name, configHash: track.configHash } : null,
-      result: run.resultJson ? (JSON.parse(run.resultJson) as StoredRunResult) : null,
+      result: run.resultJson
+        ? parseStoredJson<StoredRunResult>(run.resultJson, `result for run ${run.id}`)
+        : null,
       reused,
     };
   }

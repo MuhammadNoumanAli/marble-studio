@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { RaceHeat } from "./heat.js";
 import { resolveRaceRules } from "./rules.js";
+import { tournamentAdvance } from "./series.js";
 import type {
   RaceEvent,
   RaceEventType,
@@ -385,6 +386,41 @@ describe("race completion", () => {
     expect(result.standings.every((entry) => entry.status === "ELIMINATED")).toBe(true);
     expect(types(events)).not.toContain("winner");
     expect(types(events)).toContain("race.end");
+  });
+
+  it("orders an all-fall tournament heat by reverse elimination order", () => {
+    const heat = makeHeat("TOURNAMENT", roster(3));
+    heat.initialEvents();
+    const events = heat.update({ tick: 1, transforms: transforms(3, [-9, -10, -11]) });
+    expect(heat.completed).toBe(true);
+    const result = heat.result();
+    expect(result.completionReason).toBe("ELIMINATED_ALL");
+    expect(result.winner).toBeNull();
+    // The deepest fall is eliminated first, so the placement order is the
+    // reverse elimination order: shallowest fall leads.
+    expect(
+      events.filter((event) => event.type === "elimination").map((event) => event.seedIndex),
+    ).toEqual([2, 1, 0]);
+    expect(placements(result.standings)).toEqual([
+      [0, 1],
+      [1, 2],
+      [2, 3],
+    ]);
+    expect(tournamentAdvance(result)).toEqual({ participantId: "participant-0", allFell: true });
+  });
+
+  it("breaks all-fall ties on seedIndex before advancing a representative", () => {
+    const heat = makeHeat("TOURNAMENT", roster(2));
+    heat.initialEvents();
+    heat.update({ tick: 1, transforms: transforms(2, [-9, -9]) });
+    const result = heat.result();
+    expect(result.completionReason).toBe("ELIMINATED_ALL");
+    // Same depth: seed 0 is eliminated first, so seed 1 leads the standings.
+    expect(placements(result.standings)).toEqual([
+      [1, 1],
+      [0, 2],
+    ]);
+    expect(tournamentAdvance(result)).toEqual({ participantId: "participant-1", allFell: true });
   });
 
   it("stops at the time limit and ranks survivors by seedIndex", () => {

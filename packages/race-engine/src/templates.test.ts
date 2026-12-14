@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { MAX_RACE_PARTICIPANTS } from "@marble-studio/shared-types";
 import { getRaceTemplate, listRaceTemplates, raceTemplateConfig } from "./templates.js";
 import { modeDefaultRules } from "./rules.js";
+import { planTournamentHeats } from "./series.js";
 
 const REQUIRED_KEYS = [
   "20-countries-extreme",
@@ -41,7 +42,22 @@ describe("race templates", () => {
       expect(template.rules.maxDurationSec).toBeLessThanOrEqual(900);
       expect(template.rules.maxDurationSec).toBeGreaterThanOrEqual(5);
     }
-    expect(getRaceTemplate("world-championship")?.rules.rounds).toBe(3);
+  });
+
+  it("describes the two-round world championship bracket it actually produces", () => {
+    const championship = getRaceTemplate("world-championship");
+    expect(championship?.mode).toBe("TOURNAMENT");
+    expect(championship?.participantCount).toBe(32);
+    // 32 participants at the default heat size of 8 play four heats, then one
+    // four-marble final: two rounds, not three.
+    expect(
+      planTournamentHeats(
+        Array.from({ length: 32 }, (_, index) => index),
+        1,
+      ),
+    ).toHaveLength(4);
+    expect(championship?.description).toContain("two tournament rounds");
+    expect(championship?.description).not.toContain("three tournament rounds");
   });
 
   it("returns copies so callers cannot mutate the catalog", () => {

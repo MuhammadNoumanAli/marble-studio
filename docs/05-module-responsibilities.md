@@ -115,6 +115,15 @@ Owns the race **configuration**, not the race **rules implementation**.
 - Participant spawning, countdown, progression, leaderboard, elimination detection, round
   progression, winner detection, final results.
 - Modes: last marble standing, finish-line, multi-round elimination, survival, tournament.
+- `MULTI_ROUND` keeps running rounds until one survivor remains or the configured round budget
+  is exhausted; it never schedules a one-marble heat, and an all-fall round ends the series
+  without a champion instead of inventing one.
+- `TOURNAMENT` advances exactly one representative per heat. When every marble in a heat falls,
+  the last-eliminated marble advances by the documented placement order; the heat still reports
+  no winner, so the bracket never fabricates one.
+- The replay live board shares one ranking policy with the final standings (finishers by
+  arrival, active marbles by height, eliminations latest-first) and switches to official
+  placement once a heat ends.
 - Eliminations follow the selected mode's rules (fall threshold, finish order, timer). No
   random elimination unless a mode explicitly defines it.
 - Emits typed events consumed by HUD, audio and trace.

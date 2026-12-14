@@ -1,5 +1,5 @@
 import { execSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,7 @@ const port = 4300 + Math.floor(Math.random() * 500);
 const baseUrl = `http://127.0.0.1:${port}`;
 
 let tempDir: string;
+let storageRoot: string;
 let server: ChildProcess;
 let serverLog = "";
 
@@ -47,7 +48,7 @@ async function waitForHealth(timeoutMs: number): Promise<void> {
 
 beforeAll(async () => {
   tempDir = mkdtempSync(path.join(tmpdir(), "marble-api-test-"));
-  const storageRoot = path.join(tempDir, "storage");
+  storageRoot = path.join(tempDir, "storage");
   mkdirSync(storageRoot, { recursive: true });
 
   const databasePath = path.join(tempDir, "test.db").replaceAll("\\", "/");
@@ -1065,6 +1066,145 @@ describe("Marble Studio API", () => {
     await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
   });
 
+  it("converges small multi-round fields without scheduling one-marble heats", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Small Multi Round Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const finishLine = createTrackSegment("finish-line", "finish-1", {
+      x: 0,
+      y: 0.05,
+      z: 0,
+    }) as Extract<TrackSegment, { type: "finish-line" }>;
+    finishLine.parameters.width = 12;
+    finishLine.parameters.depth = 6;
+    const track = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({
+        name: "Small Round Arena",
+        config: {
+          version: 1,
+          environment: "stadium",
+          segments: [finishLine],
+          obstacles: [],
+          models: [],
+        },
+      })
+      .expect(201);
+
+    const createRace = async (name: string, count: number): Promise<string> => {
+      const race = await request(baseUrl)
+        .post(`/api/projects/${projectId}/races`)
+        .send({
+          name,
+          seed: `0${count}22334455667788`,
+          raceType: "MULTI_ROUND",
+          trackId: track.body.id,
+          config: {
+            rules: { rounds: 3, countdownSec: 0, maxDurationSec: 5, eliminationMode: "NONE" },
+          },
+        })
+        .expect(201);
+      await request(baseUrl)
+        .put(`/api/races/${race.body.id}/participants`)
+        .send({
+          participants: COUNTRIES.slice(0, count).map((country, index) => ({
+            countryCode: country.code,
+            colorPrimary: `#${(0x707070 + index * 0x010101).toString(16).padStart(6, "0").slice(-6)}`,
+            colorSecondary: "#aabbcc",
+            marbleSize: 0.2,
+            marbleMass: 1,
+            material: "glass" as const,
+          })),
+        })
+        .expect(200);
+      return race.body.id as string;
+    };
+
+    // Two marbles: the first heat crowns the champion instead of scheduling a
+    // one-marble round two, even though three rounds are configured.
+    const twoRaceId = await createRace("Two Marble Series", 2);
+    const twoRun = await request(baseUrl)
+      .post(`/api/races/${twoRaceId}/simulate`)
+      .send({})
+      .expect(201);
+    const twoSeries = twoRun.body.result.series;
+    expect(twoSeries.roundsExecuted).toBe(1);
+    expect(twoSeries.heatCount).toBe(1);
+    expect(twoSeries.heats[0].participantIds).toHaveLength(2);
+    expect(twoSeries.heats[0].advancedParticipantIds).toHaveLength(1);
+    expect(twoRun.body.result.winner.participantId).toBe(
+      twoSeries.heats[0].advancedParticipantIds[0],
+    );
+    const twoHeatRows = await request(baseUrl).get(twoRun.body.heatsUrl).expect(200);
+    expect(twoHeatRows.body).toHaveLength(1);
+    expect(twoHeatRows.body[0].participantIds).toHaveLength(2);
+
+    // Three marbles: two rounds, stopping as soon as one survivor remains.
+    const threeRaceId = await createRace("Three Marble Series", 3);
+    const threeRun = await request(baseUrl)
+      .post(`/api/races/${threeRaceId}/simulate`)
+      .send({})
+      .expect(201);
+    const threeSeries = threeRun.body.result.series;
+    expect(threeSeries.roundsExecuted).toBe(2);
+    expect(threeSeries.heatCount).toBe(2);
+    expect(
+      threeSeries.heats.map((heat: { participantIds: string[] }) => heat.participantIds.length),
+    ).toEqual([3, 2]);
+    expect(
+      threeSeries.heats.map(
+        (heat: { advancedParticipantIds: string[] }) => heat.advancedParticipantIds.length,
+      ),
+    ).toEqual([2, 1]);
+    expect(
+      threeSeries.heats.every(
+        (heat: { participantIds: string[] }) => heat.participantIds.length >= 2,
+      ),
+    ).toBe(true);
+    expect([...threeSeries.heats[1].participantIds].sort()).toEqual(
+      [...threeSeries.heats[0].advancedParticipantIds].sort(),
+    );
+    expect(threeRun.body.result.winner.participantId).toBe(
+      threeSeries.heats[1].advancedParticipantIds[0],
+    );
+    expect(
+      threeRun.body.result.standings.map((entry: { placement: number }) => entry.placement),
+    ).toEqual([1, 2, 3]);
+
+    const events = await request(baseUrl).get(threeRun.body.eventsUrl).expect(200);
+    const heatEnds = events.body.events.filter(
+      (entry: { type: string }) => entry.type === "series.heat.end",
+    );
+    expect(heatEnds).toHaveLength(2);
+    expect(
+      heatEnds.map((entry: { data: { advanceReason: string } }) => entry.data.advanceReason),
+    ).toEqual(["WINNER", "WINNER"]);
+    expect(
+      heatEnds.map(
+        (entry: { data: { advancedParticipantIds: string[] } }) =>
+          entry.data.advancedParticipantIds.length,
+      ),
+    ).toEqual([2, 1]);
+
+    const threeHeatRows = await request(baseUrl).get(threeRun.body.heatsUrl).expect(200);
+    expect(threeHeatRows.body.map((row: { round: number }) => row.round)).toEqual([1, 2]);
+    expect(threeHeatRows.body.every((row: { status: string }) => row.status === "COMPLETED")).toBe(
+      true,
+    );
+
+    const forced = await request(baseUrl)
+      .post(`/api/races/${threeRaceId}/simulate`)
+      .send({ force: true })
+      .expect(201);
+    expect(forced.body.traceChecksum).toBe(threeRun.body.traceChecksum);
+    expect(forced.body.result.series).toEqual(threeSeries);
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
   it("executes a tournament bracket with byes and one champion", async () => {
     const project = await request(baseUrl)
       .post("/api/projects")
@@ -1255,6 +1395,161 @@ describe("Marble Studio API", () => {
     const heats = await request(baseUrl).get(left.body.heatsUrl).expect(200);
     expect(heats.body).toHaveLength(1);
 
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("marks a failed simulation FAILED, restores READY and never reuses it", async () => {
+    const finishLine = createTrackSegment("finish-line", "finish-1", {
+      x: 0,
+      y: 0.05,
+      z: 0,
+    }) as Extract<TrackSegment, { type: "finish-line" }>;
+    finishLine.parameters.width = 8;
+    finishLine.parameters.depth = 6;
+    const trackConfig = {
+      version: 1,
+      environment: "stadium",
+      segments: [finishLine],
+      obstacles: [],
+      models: [],
+    };
+    const marbleRoster = (count: number) =>
+      COUNTRIES.slice(0, count).map((country, index) => ({
+        countryCode: country.code,
+        colorPrimary: `#${(0x808080 + index * 0x010101).toString(16).padStart(6, "0").slice(-6)}`,
+        colorSecondary: "#bbccdd",
+        marbleSize: 0.2,
+        marbleMass: 1,
+        material: "glass" as const,
+      }));
+
+    // A healthy run first: the forced failure must not damage its bundle.
+    const healthyProject = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Healthy Trace Project" })
+      .expect(201);
+    const healthyProjectId = healthyProject.body.id as string;
+    const healthyTrack = await request(baseUrl)
+      .post(`/api/projects/${healthyProjectId}/tracks`)
+      .send({ name: "Healthy Arena", config: trackConfig })
+      .expect(201);
+    const healthyRace = await request(baseUrl)
+      .post(`/api/projects/${healthyProjectId}/races`)
+      .send({
+        name: "Healthy Sprint",
+        seed: "9999888877776666",
+        raceType: "FINISH_LINE",
+        trackId: healthyTrack.body.id,
+        config: {
+          rules: {
+            maxDurationSec: 20,
+            countdownSec: 0,
+            eliminationMode: "NONE",
+            finishLineRequired: true,
+          },
+        },
+      })
+      .expect(201);
+    await request(baseUrl)
+      .put(`/api/races/${healthyRace.body.id}/participants`)
+      .send({ participants: marbleRoster(2) })
+      .expect(200);
+    const healthyRun = await request(baseUrl)
+      .post(`/api/races/${healthyRace.body.id}/simulate`)
+      .send({})
+      .expect(201);
+    expect(healthyRun.body.status).toBe("COMPLETED");
+
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Failure Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+    const track = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({ name: "Failure Arena", config: trackConfig })
+      .expect(201);
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({
+        name: "Blocked Sprint",
+        seed: "5555444433332222",
+        raceType: "FINISH_LINE",
+        trackId: track.body.id,
+        config: {
+          rules: {
+            maxDurationSec: 20,
+            countdownSec: 0,
+            eliminationMode: "NONE",
+            finishLineRequired: true,
+          },
+        },
+      })
+      .expect(201);
+    const raceId = race.body.id as string;
+    await request(baseUrl)
+      .put(`/api/races/${raceId}/participants`)
+      .send({ participants: marbleRoster(2) })
+      .expect(200);
+
+    // Occupy the project's storage path with a file: the heat executes, then
+    // the atomic trace write fails with ENOTDIR.
+    mkdirSync(path.join(storageRoot, "projects"), { recursive: true });
+    const blocker = path.join(storageRoot, "projects", projectId);
+    writeFileSync(blocker, "not a directory");
+
+    const failed = await request(baseUrl).post(`/api/races/${raceId}/simulate`).send({});
+    expect(failed.status).toBe(500);
+
+    const failedRuns = await request(baseUrl).get(`/api/races/${raceId}/runs`).expect(200);
+    expect(failedRuns.body).toHaveLength(1);
+    const failedRun = failedRuns.body[0] as {
+      id: string;
+      status: string;
+      traceChecksum: string | null;
+      errorMessage: string | null;
+    };
+    expect(failedRun.status).toBe("FAILED");
+    expect(failedRun.errorMessage).toContain("ENOTDIR");
+    expect(failedRun.traceChecksum).toBeNull();
+    await request(baseUrl).get(`/api/runs/${failedRun.id}/trace`).expect(404);
+
+    const stateAfterFailure = await request(baseUrl).get(`/api/races/${raceId}`).expect(200);
+    expect(stateAfterFailure.body.status).toBe("READY");
+
+    // The verified bundle from the healthy race is still served untouched.
+    const healthyTrace = await fetch(`${baseUrl}${healthyRun.body.traceUrl}`);
+    expect(healthyTrace.status).toBe(200);
+    expect(
+      Buffer.from(await healthyTrace.arrayBuffer())
+        .subarray(0, 4)
+        .toString("ascii"),
+    ).toBe("MST1");
+
+    rmSync(blocker, { force: true });
+    const retried = await request(baseUrl)
+      .post(`/api/races/${raceId}/simulate`)
+      .send({})
+      .expect(201);
+    expect(retried.body.status).toBe("COMPLETED");
+    expect(retried.body.reused).toBe(false);
+    expect(retried.body.id).not.toBe(failedRun.id);
+
+    const runsAfterRetry = await request(baseUrl).get(`/api/races/${raceId}/runs`).expect(200);
+    expect(runsAfterRetry.body).toHaveLength(2);
+    expect(runsAfterRetry.body.map((row: { status: string }) => row.status).sort()).toEqual([
+      "COMPLETED",
+      "FAILED",
+    ]);
+    const stateAfterRetry = await request(baseUrl).get(`/api/races/${raceId}`).expect(200);
+    expect(stateAfterRetry.body.status).toBe("COMPLETED");
+
+    // The failed attempt left no partial trace behind.
+    expect(
+      existsSync(path.join(storageRoot, "projects", projectId, "runs", `${failedRun.id}.mst`)),
+    ).toBe(false);
+
+    await request(baseUrl).delete(`/api/projects/${healthyProjectId}`).expect(200);
     await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
   });
 });

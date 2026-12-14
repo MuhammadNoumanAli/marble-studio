@@ -379,6 +379,45 @@ export function buildSeriesOutcome(
   };
 }
 
+export interface TournamentAdvance {
+  /** The participant the bracket advances from this heat. */
+  participantId: string;
+  /**
+   * True when every marble in the heat fell (`ELIMINATED_ALL`), so the heat
+   * produced no winner and the bracket advanced the top of the documented
+   * placement order instead. The heat result still reports `winner: null`.
+   */
+  allFell: boolean;
+}
+
+/**
+ * Chooses the single participant a tournament heat advances.
+ *
+ * Normally the heat winner advances. A heat where every marble fell has no
+ * winner (`ELIMINATED_ALL`); rather than fabricating one, the bracket advances
+ * exactly one representative: the top of the heat's documented placement
+ * order. At `ELIMINATED_ALL` that is the marble eliminated last (the shallowest
+ * fall within a tie-break tick), because standings list eliminations in
+ * reverse elimination order. The decision stays deterministic and the heat
+ * result keeps `winner: null`, so no heat ever reports a winner it did not
+ * have. A final heat that ends this way leaves the series without a champion.
+ */
+export function tournamentAdvance(result: RaceResult): TournamentAdvance {
+  const leader = result.standings[0];
+  if (!leader) {
+    throw new RangeError("A tournament heat produced no standings");
+  }
+  if (result.winner) {
+    return { participantId: result.winner.participantId, allFell: false };
+  }
+  if (result.completionReason !== "ELIMINATED_ALL") {
+    throw new Error(
+      `Tournament heat has no winner for completion reason ${result.completionReason}`,
+    );
+  }
+  return { participantId: leader.participantId, allFell: true };
+}
+
 /** Seeds a derived per-heat seed without ever passing the 64-bit value through Number. */
 export function deriveHeatSeed(seed: bigint, round: number, heat: number): bigint {
   const UINT64_MASK = 0xffffffffffffffffn;

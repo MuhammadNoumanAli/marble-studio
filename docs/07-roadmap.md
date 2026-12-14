@@ -110,12 +110,16 @@ Implemented
 - Five modes (`LAST_STANDING`, `FINISH_LINE`, `MULTI_ROUND`, `SURVIVAL`, `TOURNAMENT`) on one
   heat state machine: countdown → start → elimination/finish → winner → celebration. Rules
   ignore touches and falls until the countdown ends.
-- Real multi-round execution: every configured round runs and is persisted, qualifiers advance
-  by `ceil(n/2)` per non-final round, the final round produces exactly one winner, and round
-  planning is never mistaken for execution.
+- Real multi-round execution: rounds run until one survivor remains (the champion) or the
+  configured round budget is exhausted, and a round is never reduced to a one-marble heat, so
+  a small field can finish early. Qualifiers advance by `ceil(n/2)` per non-final round, the
+  final executed round advances exactly one winner, and round planning is never mistaken for
+  execution. The standard 10→5→3 series still executes every configured round.
 - Real tournament execution: deterministic snake split into heats (`tournamentHeatSize`,
-  default 8), one winner per heat, byes run as real 1-marble heats, bracket and heat history
-  preserved and persisted; supported up to 32 participants (series limit).
+  default 8), exactly one representative advances per heat — the heat winner, or the
+  last-eliminated marble when every marble in the heat fell (documented policy, never a
+  fabricated winner) — byes run as real 1-marble heats, bracket and heat history preserved
+  and persisted; supported up to 32 participants (series limit).
 - Participant identity is preserved across rounds via original `seedIndex`; heat seeds derive
   from `(seed, round, heat)` through BigInt, so repeat runs are byte-identical.
 - Countdown gate lives in the simulation timeline: snapshot poses are frozen for
@@ -145,10 +149,11 @@ Verified
 - Unit coverage: heat elimination ordering, duplicate prevention, finish detection, completion,
   duration clamp, time-limit ordering, countdown gating at 0 s and 3 s, series advancement,
   duplicate-advancement rejection, byes and odd groups, tie-breaks, bracket sizes and champion
-  consistency; trace header/footer, checksum verification, truncation, corruption, unsupported
-  versions and participant mismatch.
+  consistency, tournament all-fall advancement, live-board ordering, trace header/footer,
+  checksum verification, truncation, corruption, unsupported versions and participant mismatch.
 - API integration coverage: finish-line and elimination-zone races, multi-round and tournament
-  persistence, run reuse/force, concurrent simulation requests and GLB rejection.
+  persistence, small multi-round convergence (2 and 3 participants), run reuse/force, concurrent
+  simulation requests, forced-failure cleanup with a READY restore and GLB rejection.
 - Playwright race-day spec runs all three workflows (single race with 3 s countdown,
   10→5→3 multi-round, 5-participant tournament with byes and champion) and recomputes the
   footer and combined checksums in the browser.

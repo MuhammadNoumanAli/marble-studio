@@ -9,6 +9,7 @@ import {
   planMultiRoundHeat,
   planTournamentHeats,
   splitIntoHeats,
+  tournamentAdvance,
   type SeriesHeatOutcome,
 } from "./series.js";
 import type { RaceParticipantIdentity, RaceResult, RaceStanding, StandingStatus } from "./types.js";
@@ -259,5 +260,63 @@ describe("executed series outcomes", () => {
     expect(first).not.toBe(deriveHeatSeed(0x0123456789abcdefn, 2, 4));
     expect(first).toBeGreaterThanOrEqual(0n);
     expect(first).toBeLessThan(1n << 64n);
+  });
+});
+
+describe("tournament all-fall advancement", () => {
+  it("advances the heat winner when one exists", () => {
+    const decided = heat(
+      1,
+      0,
+      [0, 1],
+      [standing(1, 1, "WINNER"), standing(0, 2, "ELIMINATED", 20)],
+      1,
+      [1],
+      0,
+      40,
+    );
+    expect(tournamentAdvance(decided.result)).toEqual({ participantId: "p1", allFell: false });
+  });
+
+  it("advances exactly the last-eliminated marble without fabricating a winner", () => {
+    // Standings at ELIMINATED_ALL list eliminations in reverse elimination
+    // order, so placement 1 is the marble eliminated last.
+    const allFell = heat(
+      1,
+      0,
+      [0, 1, 2],
+      [
+        standing(0, 1, "ELIMINATED", 30),
+        standing(1, 2, "ELIMINATED", 31),
+        standing(2, 3, "ELIMINATED", 32),
+      ],
+      null,
+      [0],
+      0,
+      40,
+    );
+    const advance = tournamentAdvance(allFell.result);
+    expect(advance).toEqual({ participantId: "p0", allFell: true });
+    expect(allFell.result.winner).toBeNull();
+    expect(allFell.result.completionReason).toBe("ELIMINATED_ALL");
+    expect(allFell.result.standings[0]?.status).toBe("ELIMINATED");
+    // Same standings always produce the same representative.
+    expect(tournamentAdvance(allFell.result)).toEqual(advance);
+  });
+
+  it("rejects a heat that has no winner for another reason or no standings", () => {
+    const broken = heat(
+      1,
+      0,
+      [0, 1],
+      [standing(0, 1, "WINNER"), standing(1, 2, "SURVIVED")],
+      0,
+      [0],
+      0,
+      40,
+    );
+    const noWinner = { ...broken.result, winner: null, completionReason: "TIME_LIMIT" as const };
+    expect(() => tournamentAdvance(noWinner)).toThrow(/no winner/);
+    expect(() => tournamentAdvance({ ...broken.result, standings: [] })).toThrow(/no standings/);
   });
 });

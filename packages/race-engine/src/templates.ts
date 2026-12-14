@@ -135,10 +135,10 @@ const RACE_TEMPLATES: readonly RaceTemplate[] = [
     key: "world-championship",
     name: "World Championship",
     description:
-      "Thirty-two countries, three tournament rounds and a stadium final. Bracket seeding is deterministic.",
+      "Thirty-two countries over two tournament rounds: four heats of eight, then a four-marble final. Bracket seeding is deterministic.",
     mode: "TOURNAMENT",
     participantCount: 32,
-    rules: { rounds: 3, maxDurationSec: 180 },
+    rules: { maxDurationSec: 180 },
     formation: "GRID",
     marble: { size: 0.22, mass: 1 },
     environment: "stadium",
