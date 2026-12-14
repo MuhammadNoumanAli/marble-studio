@@ -14,7 +14,9 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
-    include: ["@marble-studio/shared-types", "three", "@dimforge/rapier3d-compat"],
+    // Workspace packages stay out of the pre-bundle so the dev server resolves
+    // their ESM output directly and never serves stale exports.
+    include: ["three", "@dimforge/rapier3d-compat"],
   },
   build: {
     commonjsOptions: {

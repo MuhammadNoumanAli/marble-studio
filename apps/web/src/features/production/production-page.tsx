@@ -8,14 +8,20 @@ import {
   CardTitle,
   EmptyState,
   InlineError,
+  Input,
   Skeleton,
   buttonVariants,
   cn,
   type BadgeProps,
 } from "@marble-studio/ui";
+import type { MixSummary, PreviewSchedule } from "@marble-studio/audio-engine";
 import {
+  DEFAULT_RENDER_AUDIO_OPTIONS,
+  DEFAULT_RENDER_OVERLAY_OPTIONS,
   RENDER_PRESETS,
   isActiveRenderStatus,
+  type RenderAudioOptions,
+  type RenderOverlayOptions,
   type RenderPreset,
 } from "@marble-studio/shared-types";
 import {
@@ -34,9 +40,12 @@ import { Link, useParams } from "react-router-dom";
 import { io } from "socket.io-client";
 import { API_ORIGIN, api } from "@/lib/api";
 import { formatBytes, formatDate } from "@/lib/format";
-import type { ProjectSummary, RaceSummary, RenderJobRecord } from "@/lib/types";
+import type { ProjectSummary, RaceRunSummary, RaceSummary, RenderJobRecord } from "@/lib/types";
 import { useApiQuery } from "@/lib/use-api-query";
 import { ErrorBanner } from "../shared/error-banner";
+import { buildPreviewTimeline } from "./audio-preview.js";
+import { AudioPreviewPanel } from "./audio-preview-panel.js";
+import { StoragePanel } from "./storage-panel.js";
 
 type BadgeVariant = NonNullable<BadgeProps["variant"]>;
 
@@ -65,6 +74,40 @@ interface JobProgressEvent {
 }
 
 const TERMINAL_STATUSES = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
+
+const OVERLAY_TOGGLES: ReadonlyArray<{
+  key: keyof RenderOverlayOptions;
+  label: string;
+  hint: string;
+}> = [
+  { key: "title", label: "Title", hint: "Project and race panel" },
+  { key: "leaderboard", label: "Leaderboard", hint: "Live order, top 6" },
+  { key: "eliminations", label: "Eliminations", hint: "Out banner on elimination" },
+  { key: "labels", label: "Marble labels", hint: "Names tracked to the marbles" },
+  { key: "winner", label: "Winner", hint: "Gold winner celebration" },
+  { key: "intro", label: "Intro card", hint: "Roster and countdown card" },
+  { key: "outro", label: "Outro card", hint: "Final results card" },
+];
+
+const MUSIC_SLOTS: ReadonlyArray<{
+  slot: "intro" | "race" | "outro";
+  label: string;
+  option: "introTrackId" | "raceTrackId" | "outroTrackId";
+}> = [
+  { slot: "intro", label: "Intro music", option: "introTrackId" },
+  { slot: "race", label: "Race music", option: "raceTrackId" },
+  { slot: "outro", label: "Outro music", option: "outroTrackId" },
+];
+
+function latestCompletedRun(runs: readonly RaceRunSummary[]): RaceRunSummary | null {
+  const completed = runs.filter((run) => run.status === "COMPLETED" && run.result);
+  completed.sort((left, right) => {
+    const leftAt = left.finishedAt ?? left.createdAt;
+    const rightAt = right.finishedAt ?? right.createdAt;
+    return rightAt.localeCompare(leftAt);
+  });
+  return completed[0] ?? null;
+}
 
 const STAGE_LABELS: Readonly<Record<string, string>> = {
   CLAIMED: "Claimed",
@@ -122,12 +165,61 @@ export function ProductionPage() {
   const jobsQuery = useApiQuery(() => api.renderJobs.list(), []);
   const [raceId, setRaceId] = useState("");
   const [preset, setPreset] = useState<RenderPreset>("DRAFT");
+  const [overlayOptions, setOverlayOptions] = useState<RenderOverlayOptions>({
+    ...DEFAULT_RENDER_OVERLAY_OPTIONS,
+  });
+  const [audioOptions, setAudioOptions] = useState<RenderAudioOptions>({
+    ...DEFAULT_RENDER_AUDIO_OPTIONS,
+  });
+  const [filename, setFilename] = useState("");
   const [creating, setCreating] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [overlay, setOverlay] = useState<Record<string, JobOverlay>>({});
 
   const reloadJobs = jobsQuery.reload;
+  const catalogQuery = useApiQuery(() => api.audio.assets(), []);
+  const runsQuery = useApiQuery(
+    () => (raceId ? api.races.runs(raceId) : Promise.resolve([])),
+    [raceId],
+  );
+  const latestRun = useMemo(() => latestCompletedRun(runsQuery.data ?? []), [runsQuery.data]);
+  const eventsQuery = useApiQuery(
+    () => (latestRun ? api.runs.events(latestRun.id) : Promise.resolve(null)),
+    [latestRun?.id],
+  );
+
+  const preview = useMemo<{
+    schedule: PreviewSchedule | null;
+    summary: MixSummary | null;
+    error: string | null;
+  }>(() => {
+    const catalog = catalogQuery.data;
+    const run = latestRun;
+    const events = eventsQuery.data?.events;
+    if (!catalog || !run?.result || !events) {
+      return { schedule: null, summary: null, error: null };
+    }
+    try {
+      const built = buildPreviewTimeline({
+        result: {
+          durationTicks: run.result.durationTicks,
+          raceStartTick: run.result.raceStartTick,
+          countdownTicks: run.result.countdownTicks,
+        },
+        events,
+        options: audioOptions,
+        catalog,
+      });
+      return { schedule: built.schedule, summary: built.summary, error: null };
+    } catch (error) {
+      return {
+        schedule: null,
+        summary: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }, [audioOptions, catalogQuery.data, eventsQuery.data, latestRun]);
 
   useEffect(() => {
     const socket = io(`${API_ORIGIN}/events`, {
@@ -238,7 +330,14 @@ export function ProductionPage() {
     setCreating(true);
     setActionError(null);
     try {
-      await api.renderJobs.create(raceId, { preset });
+      await api.renderJobs.create(raceId, {
+        preset,
+        options: {
+          overlays: overlayOptions,
+          audio: audioOptions,
+          filename: filename.trim() === "" ? null : filename.trim(),
+        },
+      });
       reloadJobs();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "The render job could not be queued");
@@ -262,6 +361,11 @@ export function ProductionPage() {
     }
   };
 
+  const catalog = catalogQuery.data;
+  const musicAssets = (catalog?.assets ?? []).filter(
+    (asset) => asset.kind === "music" && asset.selectable,
+  );
+
   return (
     <div className="space-y-6" data-testid="production-page">
       <div>
@@ -278,12 +382,14 @@ export function ProductionPage() {
         <div>
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-2xl font-semibold tracking-tight">Video Production</h1>
-            <Badge variant="default">Phase 7</Badge>
+            <Badge variant="default">Phase 8</Badge>
           </div>
           <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
-            Queue an offline render of a completed simulation. The worker captures every frame in
-            headless Chromium, streams it to FFmpeg, muxes an MP4 and validates the result with
-            ffprobe. Only one job renders at a time.
+            Queue an offline render of a completed simulation with intro, countdown, labels,
+            eliminations, leaderboard, winner and outro overlays plus a mixed music and SFX
+            soundtrack. The worker captures every frame in headless Chromium, mixes audio with
+            FFmpeg, muxes a faststart MP4 and validates the result with ffprobe. Only one job
+            renders at a time.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -420,6 +526,196 @@ export function ProductionPage() {
             })}
           </div>
 
+          <Input
+            data-testid="render-filename"
+            value={filename}
+            onChange={(event) => setFilename(event.target.value)}
+            disabled={Boolean(activeJob)}
+            placeholder="Optional download name, e.g. finals-race-day"
+            aria-label="Download filename"
+            className="max-w-md"
+          />
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div className="rounded-lg border border-border p-3">
+              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                Overlays
+              </p>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                {OVERLAY_TOGGLES.map((toggle) => (
+                  <label
+                    key={toggle.key}
+                    className="flex items-start gap-2 text-xs"
+                    title={toggle.hint}
+                  >
+                    <input
+                      type="checkbox"
+                      data-testid={`render-overlay-${toggle.key}`}
+                      checked={overlayOptions[toggle.key]}
+                      disabled={Boolean(activeJob)}
+                      onChange={(event) =>
+                        setOverlayOptions((previous) => ({
+                          ...previous,
+                          [toggle.key]: event.target.checked,
+                        }))
+                      }
+                      className="mt-0.5 h-3.5 w-3.5"
+                    />
+                    <span>
+                      <span className="block font-medium text-foreground">{toggle.label}</span>
+                      <span className="block text-[11px] text-muted-foreground">{toggle.hint}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-3 rounded-lg border border-border p-3">
+              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                Audio
+              </p>
+              <div className="flex flex-wrap gap-4 text-xs">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    data-testid="render-audio-music"
+                    checked={audioOptions.music}
+                    disabled={Boolean(activeJob)}
+                    onChange={(event) =>
+                      setAudioOptions((previous) => ({
+                        ...previous,
+                        music: event.target.checked,
+                      }))
+                    }
+                    className="h-3.5 w-3.5"
+                  />
+                  Music beds
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    data-testid="render-audio-sfx"
+                    checked={audioOptions.sfx}
+                    disabled={Boolean(activeJob)}
+                    onChange={(event) =>
+                      setAudioOptions((previous) => ({
+                        ...previous,
+                        sfx: event.target.checked,
+                      }))
+                    }
+                    className="h-3.5 w-3.5"
+                  />
+                  Sound effects
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    data-testid="render-audio-ducking"
+                    checked={audioOptions.ducking}
+                    disabled={Boolean(activeJob)}
+                    onChange={(event) =>
+                      setAudioOptions((previous) => ({
+                        ...previous,
+                        ducking: event.target.checked,
+                      }))
+                    }
+                    className="h-3.5 w-3.5"
+                  />
+                  Duck music under announcements
+                </label>
+              </div>
+
+              {!audioOptions.music && !audioOptions.sfx ? (
+                <p className="text-[11px] text-muted-foreground">
+                  Audio is muted; the export will have no audio stream.
+                </p>
+              ) : null}
+
+              <div className="grid gap-2 sm:grid-cols-3">
+                {MUSIC_SLOTS.map((entry) => (
+                  <label key={entry.slot} className="block space-y-1 text-xs">
+                    <span className="text-muted-foreground">{entry.label}</span>
+                    <select
+                      data-testid={`render-audio-${entry.slot}-track`}
+                      value={audioOptions[entry.option] ?? ""}
+                      disabled={Boolean(activeJob) || !audioOptions.music}
+                      onChange={(event) =>
+                        setAudioOptions((previous) => ({
+                          ...previous,
+                          [entry.option]: event.target.value === "" ? null : event.target.value,
+                        }))
+                      }
+                      className="h-8 w-full rounded-lg border border-border bg-transparent px-2 text-xs text-foreground"
+                    >
+                      <option value="">Catalog default</option>
+                      {musicAssets
+                        .filter((asset) => asset.category === entry.slot)
+                        .map((asset) => (
+                          <option key={asset.id} value={asset.id}>
+                            {asset.name}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                ))}
+              </div>
+
+              <div className="grid gap-2 sm:grid-cols-2">
+                <label className="block space-y-1 text-xs">
+                  <span className="flex items-center justify-between text-muted-foreground">
+                    <span>Music volume</span>
+                    <span className="tabular-nums">{audioOptions.musicVolume.toFixed(2)}</span>
+                  </span>
+                  <input
+                    type="range"
+                    data-testid="render-audio-music-volume"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={audioOptions.musicVolume}
+                    disabled={Boolean(activeJob) || !audioOptions.music}
+                    onChange={(event) =>
+                      setAudioOptions((previous) => ({
+                        ...previous,
+                        musicVolume: Number(event.target.value),
+                      }))
+                    }
+                    className="w-full"
+                  />
+                </label>
+                <label className="block space-y-1 text-xs">
+                  <span className="flex items-center justify-between text-muted-foreground">
+                    <span>SFX volume</span>
+                    <span className="tabular-nums">{audioOptions.sfxVolume.toFixed(2)}</span>
+                  </span>
+                  <input
+                    type="range"
+                    data-testid="render-audio-sfx-volume"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={audioOptions.sfxVolume}
+                    disabled={Boolean(activeJob) || !audioOptions.sfx}
+                    onChange={(event) =>
+                      setAudioOptions((previous) => ({
+                        ...previous,
+                        sfxVolume: Number(event.target.value),
+                      }))
+                    }
+                    className="w-full"
+                  />
+                </label>
+              </div>
+              {catalogQuery.error ? (
+                <p className="text-[11px] text-destructive">
+                  Audio catalog unavailable: {catalogQuery.error}
+                </p>
+              ) : !catalog ? (
+                <p className="text-[11px] text-muted-foreground">Loading audio catalog…</p>
+              ) : null}
+            </div>
+          </div>
+
           {activeJob ? (
             <p className="text-xs text-warning" data-testid="render-active-hint">
               Render job {activeJob.id} is {activeJob.status}. Wait for it to finish or cancel it
@@ -428,6 +724,13 @@ export function ProductionPage() {
           ) : null}
         </CardContent>
       </Card>
+
+      <AudioPreviewPanel
+        schedule={preview.schedule}
+        summary={preview.summary}
+        error={preview.error ?? eventsQuery.error}
+        catalog={catalog ?? null}
+      />
 
       {projectJobs.length === 0 ? (
         <Card>
@@ -477,6 +780,9 @@ export function ProductionPage() {
                         {job.preset} · {job.width}×{job.height} @ {job.fps} fps · attempt{" "}
                         {job.attempt + 1}/{job.maxAttempts}
                         {job.durationSec !== null ? ` · ${job.durationSec.toFixed(1)} s race` : ""}
+                        {job.options.audio.music || job.options.audio.sfx
+                          ? " · audio mix"
+                          : " · muted export"}
                         {job.export ? ` · ${formatBytes(job.export.bytes)}` : ""}
                       </p>
                     </div>
@@ -568,6 +874,8 @@ export function ProductionPage() {
           })}
         </div>
       )}
+
+      <StoragePanel projectId={projectId} reloadSignal={completedCount} />
     </div>
   );
 }

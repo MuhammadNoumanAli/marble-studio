@@ -5,6 +5,7 @@ import type {
   ProjectStatus,
   RaceStatus,
   RaceType,
+  RenderJobOptions,
 } from "@marble-studio/shared-types";
 import type { RaceEvent, RaceResult } from "@marble-studio/race-engine";
 
@@ -264,9 +265,38 @@ export interface RenderJobRecord {
   heartbeatAt: string | null;
   finishedAt: string | null;
   durationSec: number | null;
+  options: RenderJobOptions;
   logsUrl: string;
   downloadUrl: string | null;
   export: RenderJobExportRecord | null;
+}
+
+/** A validated MP4 export listed by `GET /api/exports`. */
+export interface VideoExportRecord {
+  id: string;
+  renderJobId: string;
+  raceId: string;
+  raceName: string;
+  projectId: string;
+  projectName: string;
+  relativePath: string;
+  format: string;
+  width: number;
+  height: number;
+  fps: number;
+  durationSec: number;
+  bytes: number;
+  checksum: string;
+  createdAt: string;
+  downloadUrl: string;
+}
+
+export interface VideoExportList {
+  exports: VideoExportRecord[];
+  totals: {
+    count: number;
+    bytes: number;
+  };
 }
 
 export interface ApiErrorDetail {

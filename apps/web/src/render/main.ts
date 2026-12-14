@@ -8,7 +8,9 @@ import {
 import type { RaceResult } from "@marble-studio/race-engine";
 import {
   CameraSequenceV1Schema,
+  RenderOverlayOptionsSchema,
   type CameraSequenceV1,
+  type RenderOverlayOptions,
   type TrackConfigV1,
   type Vec3,
 } from "@marble-studio/shared-types";
@@ -296,6 +298,35 @@ interface CaptureContext {
   canvasHeight: number;
 }
 
+function resolveOverlayOptions(
+  raw: RenderOverlayOptions | undefined,
+  sequence: CameraSequenceV1,
+): RenderOverlayOptions {
+  if (raw) {
+    const parsed = RenderOverlayOptionsSchema.safeParse(raw);
+    if (parsed.success) {
+      return parsed.data;
+    }
+    throw Object.assign(
+      new Error(
+        `The overlay options are invalid: ${parsed.error.issues
+          .map((issue) => issue.message)
+          .join("; ")}`,
+      ),
+      { code: "OVERLAY_OPTIONS_INVALID" },
+    );
+  }
+  return {
+    title: sequence.overlays.title,
+    leaderboard: sequence.overlays.leaderboard,
+    eliminations: sequence.overlays.eliminations,
+    labels: false,
+    winner: false,
+    intro: false,
+    outro: false,
+  };
+}
+
 async function begin(configure: ConfigureMessage): Promise<void> {
   if (descriptor) {
     fatal(new Error("The worker sent configure twice"), "PROTOCOL_INVALID");
@@ -425,7 +456,8 @@ async function begin(configure: ConfigureMessage): Promise<void> {
     participants: configure.participants,
     width: configure.width,
     height: configure.height,
-    overlays: sequence.overlays,
+    overlays: resolveOverlayOptions(configure.overlays, sequence),
+    outroStartTick: configure.outroStartTick ?? null,
   });
 
   encoder = await createFrameEncoder({
@@ -593,6 +625,11 @@ async function captureFrames(context: CaptureContext): Promise<void> {
       tick,
       board,
       cameraFrame ? (context.shotNames.get(cameraFrame.shotId) ?? null) : null,
+      {
+        cameraFrame,
+        marblesBySeed: context.marblesBySeed,
+        aspect: context.canvasWidth < context.canvasHeight ? "vertical" : "landscape",
+      },
     );
 
     const payload = await codec.encode(context.canvas, index, index % segmentFrames === 0);

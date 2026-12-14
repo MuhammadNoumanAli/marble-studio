@@ -5,6 +5,8 @@
  * drift between the page and its tests.
  */
 
+import type { RenderOverlayOptions } from "@marble-studio/shared-types";
+
 /** Simulation ticks per second; the trace stores one tick per 1/60 s. */
 export const TRACE_TICKS_PER_SECOND = 60;
 
@@ -52,6 +54,10 @@ export interface CaptureDescriptor {
   participants: CaptureParticipant[];
   camera: { aspect: string; config: unknown } | null;
   result: unknown;
+  /** Phase 8 overlay switches; omitted jobs keep the Phase 7 overlay set. */
+  overlays?: RenderOverlayOptions;
+  /** Tick where the outro card starts, aligned with the audio outro bed. */
+  outroStartTick?: number;
 }
 
 export interface ConfigureMessage extends CaptureDescriptor {

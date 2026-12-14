@@ -1,4 +1,5 @@
 import type {
+  AudioCatalogView,
   CameraSequenceV1,
   GlbUpload,
   ProjectCreate,
@@ -27,6 +28,7 @@ import type {
   RunEventRecord,
   SeriesHeatRecord,
   TrackRecord,
+  VideoExportList,
 } from "./types";
 
 export const API_ORIGIN = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:4000";
@@ -180,6 +182,21 @@ export const api = {
       request<RenderJobRecord>(`/render-jobs/${id}/cancel`, { method: "POST" }),
     logsUrl: (id: string) => `${API_ORIGIN}/api/render-jobs/${id}/logs`,
     downloadUrl: (id: string) => `${API_ORIGIN}/api/render-jobs/${id}/download`,
+  },
+  audio: {
+    assets: () => request<AudioCatalogView>("/audio/assets"),
+    fileUrl: (id: string) => `${API_ORIGIN}/api/audio/assets/${encodeURIComponent(id)}/file`,
+  },
+  exports: {
+    list: (projectId?: string) =>
+      request<VideoExportList>(
+        `/exports${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
+      ),
+    remove: (id: string) =>
+      request<{ ok: true; id: string; fileRemoved: boolean }>(
+        `/exports/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
   },
   media: {
     uploadGlb: (projectId: string, input: GlbUpload) =>
