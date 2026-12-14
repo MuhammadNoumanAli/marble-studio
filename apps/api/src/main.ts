@@ -24,6 +24,15 @@ async function bootstrap(): Promise<void> {
   app.enableCors({
     origin: Array.from(new Set([webOrigin, webOrigin.replace("localhost", "127.0.0.1")])),
     credentials: true,
+    methods: ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "x-render-token", "x-worker-token", "Range", "If-Range"],
+    exposedHeaders: [
+      "Content-Range",
+      "Accept-Ranges",
+      "Content-Length",
+      "Content-Disposition",
+      "ETag",
+    ],
   });
   app.useGlobalFilters(new AllExceptionsFilter());
   app.enableShutdownHooks();

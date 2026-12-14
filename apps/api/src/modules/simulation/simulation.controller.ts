@@ -1,6 +1,7 @@
-import { Controller, Get, Param, Post, Body, Res, StreamableFile } from "@nestjs/common";
+import { Controller, Get, Head, Param, Post, Body, Req, Res, StreamableFile } from "@nestjs/common";
 import { IdSchema, RaceSimulateSchema, type RaceSimulate } from "@marble-studio/shared-types";
-import type { Response } from "express";
+import type { Request, Response } from "express";
+import { serveResolvedFile } from "../../common/http/file-response.js";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.js";
 import { SimulationService } from "./simulation.service.js";
 
@@ -38,15 +39,15 @@ export class SimulationController {
   @Get("runs/:id/events/raw")
   async downloadEvents(
     @Param("id", new ZodValidationPipe(IdSchema)) id: string,
+    @Req() request: Request,
     @Res({ passthrough: true }) response: Response,
-  ): Promise<StreamableFile> {
+  ): Promise<StreamableFile | undefined> {
     const events = await this.simulation.resolveEventsFile(id);
-    response.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
-    response.setHeader("Content-Length", String(events.bytes));
-    if (events.checksum) {
-      response.setHeader("X-Trace-Checksum", events.checksum);
-    }
-    return new StreamableFile(events.stream());
+    return serveResolvedFile({ ...events, name: `${id}.events.jsonl` }, request, response, {
+      contentType: "application/x-ndjson; charset=utf-8",
+      disposition: `attachment; filename="${id}.events.jsonl"`,
+      checksumHeader: true,
+    });
   }
 
   @Get("runs/:id/heats")
@@ -57,14 +58,27 @@ export class SimulationController {
   @Get("runs/:id/trace")
   async downloadTrace(
     @Param("id", new ZodValidationPipe(IdSchema)) id: string,
+    @Req() request: Request,
     @Res({ passthrough: true }) response: Response,
-  ): Promise<StreamableFile> {
+  ): Promise<StreamableFile | undefined> {
     const trace = await this.simulation.resolveTrace(id);
-    response.setHeader("Content-Type", "application/octet-stream");
-    response.setHeader("Content-Length", String(trace.bytes));
-    if (trace.checksum) {
-      response.setHeader("X-Trace-Checksum", trace.checksum);
-    }
-    return new StreamableFile(trace.stream());
+    return serveResolvedFile({ ...trace, name: `${id}.mst` }, request, response, {
+      contentType: "application/octet-stream",
+      checksumHeader: true,
+    });
+  }
+
+  @Head("runs/:id/trace")
+  async headTrace(
+    @Param("id", new ZodValidationPipe(IdSchema)) id: string,
+    @Req() request: Request,
+    @Res() response: Response,
+  ): Promise<void> {
+    const trace = await this.simulation.resolveTrace(id);
+    serveResolvedFile({ ...trace, name: `${id}.mst` }, request, response, {
+      contentType: "application/octet-stream",
+      checksumHeader: true,
+    });
+    response.end();
   }
 }

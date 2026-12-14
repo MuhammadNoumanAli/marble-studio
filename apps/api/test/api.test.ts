@@ -1,4 +1,5 @@
 import { execSync, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -21,6 +22,8 @@ const testDirectory = path.dirname(fileURLToPath(import.meta.url));
 const apiRoot = path.resolve(testDirectory, "..");
 const port = 4300 + Math.floor(Math.random() * 500);
 const baseUrl = `http://127.0.0.1:${port}`;
+// Test-only worker credential; the real value is never committed.
+const workerToken = "test-worker-token-5f2c8a91d4e7b306";
 
 let tempDir: string;
 let storageRoot: string;
@@ -62,6 +65,10 @@ beforeAll(async () => {
     WEB_ORIGIN: "http://localhost:5173",
     DATABASE_URL: `file:${databasePath}`,
     STORAGE_ROOT: normalizedStorage,
+    WORKER_API_TOKEN: workerToken,
+    // CI and dev temp volumes can be smaller than the production 8 GB floor;
+    // the default stays 8 GB for real deployments (docs/08 §8.15).
+    RENDER_MIN_FREE_GB: "0",
   };
 
   run("pnpm exec prisma migrate deploy", env);
@@ -1665,4 +1672,485 @@ describe("Marble Studio API", () => {
     await request(baseUrl).get(`/api/races/${raceId}/camera`).expect(404);
     await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
   });
+
+  it("queues, claims and completes a render job with protected trace ranges and downloads", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Render Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const finishLine = createTrackSegment("finish-line", "finish-render", {
+      x: 0,
+      y: 0.05,
+      z: 0,
+    }) as Extract<TrackSegment, { type: "finish-line" }>;
+    finishLine.parameters.width = 8;
+    finishLine.parameters.depth = 6;
+    const track = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({
+        name: "Render Arena",
+        config: {
+          version: 1,
+          environment: "stadium",
+          segments: [finishLine],
+          obstacles: [],
+          models: [],
+        },
+      })
+      .expect(201);
+
+    const roster = COUNTRIES.slice(0, 2).map((country, index) => ({
+      countryCode: country.code,
+      colorPrimary: `#${(0x303030 + index * 0x101010).toString(16).padStart(6, "0").slice(-6)}`,
+      colorSecondary: "#ccddee",
+      marbleSize: 0.2,
+      marbleMass: 1,
+      material: "glass" as const,
+    }));
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({
+        name: "Render Sprint",
+        seed: "a1b2c3d4e5f60718",
+        raceType: "FINISH_LINE",
+        trackId: track.body.id,
+        config: {
+          rules: {
+            maxDurationSec: 10,
+            countdownSec: 0,
+            eliminationMode: "NONE",
+            finishLineRequired: true,
+          },
+        },
+      })
+      .expect(201);
+    const raceId = race.body.id as string;
+    await request(baseUrl)
+      .put(`/api/races/${raceId}/participants`)
+      .send({ participants: roster })
+      .expect(200);
+
+    // A race that has not been simulated cannot be rendered.
+    const idleRace = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({
+        name: "Idle Sprint",
+        seed: "0011223344556677",
+        raceType: "FINISH_LINE",
+        trackId: track.body.id,
+        config: {
+          rules: {
+            maxDurationSec: 10,
+            countdownSec: 0,
+            eliminationMode: "NONE",
+            finishLineRequired: true,
+          },
+        },
+      })
+      .expect(201);
+    const unsimulated = await request(baseUrl)
+      .post(`/api/races/${idleRace.body.id}/render-jobs`)
+      .send({ preset: "DRAFT" })
+      .expect(400);
+    expect(unsimulated.body.message).toContain("Simulate the race");
+
+    await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({ preset: "ULTRA" })
+      .expect(400);
+    await request(baseUrl).post("/api/races/missing-race/render-jobs").send({}).expect(404);
+
+    const simulation = await request(baseUrl)
+      .post(`/api/races/${raceId}/simulate`)
+      .send({})
+      .expect(201);
+    expect(simulation.body.status).toBe("COMPLETED");
+
+    const created = await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({ preset: "DRAFT" })
+      .expect(201);
+    const jobId = created.body.id as string;
+    expect(created.body).toMatchObject({
+      raceId,
+      projectId,
+      preset: "DRAFT",
+      type: "LONG_FORM",
+      width: 1280,
+      height: 720,
+      fps: 30,
+      status: "QUEUED",
+      progress: 0,
+      attempt: 0,
+      downloadUrl: null,
+      export: null,
+    });
+    expect(created.body.simulationRunId).toBe(simulation.body.id);
+    expect(created.body.logsUrl).toBe(`/api/render-jobs/${jobId}/logs`);
+
+    // Only one job may occupy the global render slot.
+    await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({ preset: "DRAFT" })
+      .expect(409);
+    const listed = await request(baseUrl).get(`/api/render-jobs?raceId=${raceId}`).expect(200);
+    expect(listed.body).toHaveLength(1);
+    expect(listed.body[0].id).toBe(jobId);
+
+    // Worker control requires the shared secret.
+    await request(baseUrl)
+      .post("/api/internal/jobs/claim")
+      .send({ workerId: "worker-a" })
+      .expect(401);
+    await request(baseUrl)
+      .post("/api/internal/jobs/claim")
+      .set("x-worker-token", "not-the-token")
+      .send({ workerId: "worker-a" })
+      .expect(401);
+
+    const claimed = await request(baseUrl)
+      .post("/api/internal/jobs/claim")
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-a" })
+      .expect(201);
+    const claim = claimed.body as {
+      job: {
+        id: string;
+        pageToken: string;
+        preset: string;
+        expectedFrames: number;
+        fps: number;
+      };
+      run: {
+        id: string;
+        traceRunId: string;
+        traceUrl: string;
+        eventsUrl: string;
+        traceChecksum: string;
+        traceBytes: number;
+        expectedFrames: number;
+      };
+      track: { config: { segments: unknown[] } };
+      participants: Array<{ countryCode: string; seedIndex: number }>;
+      camera: unknown;
+      result: { trace?: { snapshotCount?: number } };
+    };
+    expect(claim.job.id).toBe(jobId);
+    expect(claim.job.preset).toBe("DRAFT");
+    expect(claim.job.expectedFrames).toBeGreaterThan(0);
+    expect(claim.job.expectedFrames).toBe(claim.run.expectedFrames);
+    expect(claim.job.pageToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(claim.run.id).toBe(simulation.body.id);
+    // Trace metadata uses the content-derived identity, not the database id.
+    expect(claim.run.traceRunId).toBe(`trace_${simulation.body.configHash.slice(0, 32)}`);
+    expect(claim.run.traceRunId).not.toBe(claim.run.id);
+    expect(claim.run.traceUrl).toBe(`/api/internal/jobs/${jobId}/trace`);
+    expect(claim.run.eventsUrl).toBe(`/api/internal/jobs/${jobId}/events`);
+    expect(claim.run.traceChecksum).toBe(simulation.body.traceChecksum);
+    expect(claim.run.traceBytes).toBe(simulation.body.traceBytes);
+    expect(claim.track.config.segments).toHaveLength(1);
+    expect(claim.participants.map((row) => row.countryCode)).toEqual(
+      roster.map((row) => row.countryCode),
+    );
+    expect(claim.camera).toBeNull();
+    expect(claim.result.trace?.snapshotCount).toBeGreaterThan(0);
+
+    const emptyClaim = await request(baseUrl)
+      .post("/api/internal/jobs/claim")
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-a" })
+      .expect(201);
+    expect(emptyClaim.body).toEqual({ job: null });
+
+    await request(baseUrl)
+      .post(`/api/internal/jobs/${jobId}/heartbeat`)
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-b" })
+      .expect(409);
+    const beat = await request(baseUrl)
+      .post(`/api/internal/jobs/${jobId}/heartbeat`)
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-a", stage: "CAPTURING", progress: 0.25 })
+      .expect(201);
+    expect(beat.body).toEqual({ cancelRequested: false, status: "PREPARING" });
+
+    // The trace is invisible without the single-use page token.
+    await request(baseUrl).get(`/api/internal/jobs/${jobId}/trace`).expect(401);
+    await request(baseUrl)
+      .get(`/api/internal/jobs/${jobId}/trace`)
+      .set("x-render-token", "0".repeat(64))
+      .expect(401);
+
+    const traceUrl = `${baseUrl}/api/internal/jobs/${jobId}/trace?token=${claim.job.pageToken}`;
+    const trace = await fetch(traceUrl);
+    expect(trace.status).toBe(200);
+    expect(trace.headers.get("accept-ranges")).toBe("bytes");
+    expect(trace.headers.get("etag")).toBe(`"${claim.run.traceChecksum}"`);
+    expect(trace.headers.get("x-trace-checksum")).toBe(claim.run.traceChecksum);
+    const traceBuffer = Buffer.from(await trace.arrayBuffer());
+    // `traceBytes` is the combined snapshot + event size; the served file is
+    // the snapshot bundle alone, so trust the response length here.
+    const servedTraceBytes = traceBuffer.byteLength;
+    expect(servedTraceBytes).toBe(Number(trace.headers.get("content-length")));
+    expect(servedTraceBytes).toBeGreaterThan(40);
+    expect(traceBuffer.subarray(0, 4).toString("ascii")).toBe("MST1");
+
+    const partial = await fetch(traceUrl, { headers: { Range: "bytes=0-39" } });
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get("content-range")).toBe(`bytes 0-39/${servedTraceBytes}`);
+    const headerBytes = Buffer.from(await partial.arrayBuffer());
+    expect(headerBytes.byteLength).toBe(40);
+    expect(headerBytes.subarray(0, 4).toString("ascii")).toBe("MST1");
+
+    // If-Range with a different validator falls back to the full file.
+    const ignoredRange = await fetch(traceUrl, {
+      headers: { Range: "bytes=0-39", "If-Range": '"stale-validator"' },
+    });
+    expect(ignoredRange.status).toBe(200);
+    expect((await ignoredRange.arrayBuffer()).byteLength).toBe(servedTraceBytes);
+
+    const beyond = await fetch(traceUrl, {
+      headers: { Range: `bytes=${servedTraceBytes}-` },
+    });
+    expect(beyond.status).toBe(416);
+    expect(beyond.headers.get("content-range")).toBe(`bytes */${servedTraceBytes}`);
+
+    const head = await fetch(traceUrl, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-length")).toBe(String(servedTraceBytes));
+    expect(head.headers.get("etag")).toBe(`"${claim.run.traceChecksum}"`);
+
+    // Worker logs are append-only and owner-scoped.
+    await request(baseUrl)
+      .post(`/api/internal/jobs/${jobId}/log`)
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-b", line: "not the owner" })
+      .expect(409);
+    for (const line of ["worker-a: boot ok", "worker-a: frames flowing"]) {
+      await request(baseUrl)
+        .post(`/api/internal/jobs/${jobId}/log`)
+        .set("x-worker-token", workerToken)
+        .send({ workerId: "worker-a", line })
+        .expect(201);
+    }
+    const logs = await request(baseUrl).get(`/api/render-jobs/${jobId}/logs`).expect(200);
+    expect(String(logs.text)).toContain("worker-a: boot ok");
+    expect(String(logs.text)).toContain("worker-a: frames flowing");
+
+    await request(baseUrl)
+      .post(`/api/internal/jobs/${jobId}/status`)
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-b", status: "RENDERING" })
+      .expect(409);
+    const rendering = await request(baseUrl)
+      .post(`/api/internal/jobs/${jobId}/status`)
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-a", status: "RENDERING", stage: "CAPTURING", progress: 0.4 })
+      .expect(201);
+    expect(rendering.body).toMatchObject({
+      status: "RENDERING",
+      stage: "CAPTURING",
+      progress: 0.4,
+    });
+
+    // Completion without an export is rejected; the job stays active.
+    await request(baseUrl)
+      .post(`/api/internal/jobs/${jobId}/status`)
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-a", status: "COMPLETED" })
+      .expect(400);
+
+    const exportBytes = Buffer.from("fake mp4 payload for the render integration test");
+    const exportChecksum = createHash("sha256").update(exportBytes).digest("hex");
+    const relativePath = `exports/render-test/${jobId}.mp4`;
+    mkdirSync(path.join(storageRoot, "exports", "render-test"), { recursive: true });
+    writeFileSync(path.join(storageRoot, ...relativePath.split("/")), exportBytes);
+    const durationSec = claim.job.expectedFrames / claim.job.fps;
+
+    const completed = await request(baseUrl)
+      .post(`/api/internal/jobs/${jobId}/status`)
+      .set("x-worker-token", workerToken)
+      .send({
+        workerId: "worker-a",
+        status: "COMPLETED",
+        stage: "COMPLETED",
+        output: {
+          relativePath,
+          bytes: exportBytes.byteLength,
+          checksum: exportChecksum,
+          durationSec,
+          width: created.body.width,
+          height: created.body.height,
+          fps: created.body.fps,
+          format: "mp4",
+        },
+      })
+      .expect(201);
+    expect(completed.body).toMatchObject({
+      status: "COMPLETED",
+      stage: "COMPLETED",
+      progress: 1,
+      workerId: "worker-a",
+      downloadUrl: `/api/render-jobs/${jobId}/download`,
+    });
+    expect(completed.body.export).toEqual({
+      relativePath,
+      bytes: exportBytes.byteLength,
+      checksum: exportChecksum,
+      durationSec,
+    });
+
+    const stored = await request(baseUrl).get(`/api/render-jobs/${jobId}`).expect(200);
+    expect(stored.body.status).toBe("COMPLETED");
+    expect(stored.body.finishedAt).not.toBeNull();
+
+    const download = await fetch(`${baseUrl}/api/render-jobs/${jobId}/download`);
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-type")).toBe("video/mp4");
+    expect(download.headers.get("x-trace-checksum")).toBe(exportChecksum);
+    expect(download.headers.get("etag")).toBe(`"${exportChecksum}"`);
+    expect(download.headers.get("content-disposition")).toContain(`${jobId}.mp4`);
+    expect(Buffer.from(await download.arrayBuffer()).toString("utf8")).toBe(
+      exportBytes.toString("utf8"),
+    );
+    const rangedDownload = await fetch(`${baseUrl}/api/render-jobs/${jobId}/download`, {
+      headers: { Range: "bytes=0-3" },
+    });
+    expect(rangedDownload.status).toBe(206);
+    expect(Buffer.from(await rangedDownload.arrayBuffer()).toString("utf8")).toBe("fake");
+
+    // A terminal job revokes its page token.
+    await request(baseUrl)
+      .get(`/api/internal/jobs/${jobId}/trace?token=${claim.job.pageToken}`)
+      .expect(401);
+
+    // SHORTS is vertical; a long-form override downgrades it to STANDARD.
+    const second = await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({ preset: "SHORTS", type: "LONG_FORM" })
+      .expect(201);
+    expect(second.body).toMatchObject({
+      preset: "STANDARD",
+      type: "LONG_FORM",
+      width: 1920,
+      height: 1080,
+      status: "QUEUED",
+    });
+    const cancelled = await request(baseUrl)
+      .post(`/api/render-jobs/${second.body.id}/cancel`)
+      .expect(201);
+    expect(cancelled.body.status).toBe("CANCELLED");
+    expect(cancelled.body.finishedAt).not.toBeNull();
+    await request(baseUrl).post(`/api/render-jobs/${second.body.id}/cancel`).expect(409);
+
+    const jobsAfter = await request(baseUrl).get(`/api/render-jobs?raceId=${raceId}`).expect(200);
+    expect(jobsAfter.body.map((row: { status: string }) => row.status).sort()).toEqual([
+      "CANCELLED",
+      "COMPLETED",
+    ]);
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  });
+
+  it("requeues a job whose worker heartbeat expired and lets another worker claim it", async () => {
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Stale Worker Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+
+    const finishLine = createTrackSegment("finish-line", "finish-stale", {
+      x: 0,
+      y: 0.05,
+      z: 0,
+    }) as Extract<TrackSegment, { type: "finish-line" }>;
+    finishLine.parameters.width = 8;
+    finishLine.parameters.depth = 6;
+    const track = await request(baseUrl)
+      .post(`/api/projects/${projectId}/tracks`)
+      .send({
+        name: "Stale Arena",
+        config: {
+          version: 1,
+          environment: "stadium",
+          segments: [finishLine],
+          obstacles: [],
+          models: [],
+        },
+      })
+      .expect(201);
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({
+        name: "Stale Sprint",
+        seed: "1122334455667788",
+        raceType: "FINISH_LINE",
+        trackId: track.body.id,
+        config: {
+          rules: {
+            maxDurationSec: 10,
+            countdownSec: 0,
+            eliminationMode: "NONE",
+            finishLineRequired: true,
+          },
+        },
+      })
+      .expect(201);
+    await request(baseUrl)
+      .put(`/api/races/${race.body.id}/participants`)
+      .send({
+        participants: COUNTRIES.slice(0, 2).map((country, index) => ({
+          countryCode: country.code,
+          colorPrimary: `#${(0x505050 + index * 0x101010).toString(16).padStart(6, "0").slice(-6)}`,
+          colorSecondary: "#ddeeff",
+          marbleSize: 0.2,
+          marbleMass: 1,
+          material: "glass" as const,
+        })),
+      })
+      .expect(200);
+    await request(baseUrl).post(`/api/races/${race.body.id}/simulate`).send({}).expect(201);
+
+    const created = await request(baseUrl)
+      .post(`/api/races/${race.body.id}/render-jobs`)
+      .send({ preset: "DRAFT" })
+      .expect(201);
+    const jobId = created.body.id as string;
+
+    const firstClaim = await request(baseUrl)
+      .post("/api/internal/jobs/claim")
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-a" })
+      .expect(201);
+    expect(firstClaim.body.job.id).toBe(jobId);
+
+    // The API requeues after 30 s without a heartbeat (docs/08 §8.5.7).
+    await new Promise((resolve) => setTimeout(resolve, 32_000));
+
+    const secondClaim = await request(baseUrl)
+      .post("/api/internal/jobs/claim")
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-b" })
+      .expect(201);
+    expect(secondClaim.body.job).not.toBeNull();
+    expect(secondClaim.body.job.id).toBe(jobId);
+    expect(secondClaim.body.job.attempt).toBe(1);
+
+    const requeued = await request(baseUrl).get(`/api/render-jobs/${jobId}`).expect(200);
+    expect(requeued.body).toMatchObject({
+      status: "PREPARING",
+      workerId: "worker-b",
+      attempt: 1,
+    });
+
+    // Free the single global slot for any later test run.
+    await request(baseUrl)
+      .post(`/api/internal/jobs/${jobId}/status`)
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-b", status: "FAILED", errorMessage: "stale worker test" })
+      .expect(201);
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+  }, 60_000);
 });

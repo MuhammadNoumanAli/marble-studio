@@ -12,6 +12,9 @@ const EnvSchema = z.object({
   FFMPEG_ENCODER: z.enum(["auto", "qsv", "mf", "libx264"]).default("auto"),
   WORKER_API_TOKEN: z.string().optional(),
   TOKEN_ENCRYPTION_KEY: z.string().optional(),
+  /** Free-space guard applied before a render job is queued (docs/08 §8.15). */
+  RENDER_MIN_FREE_GB: z.coerce.number().nonnegative().max(100_000).default(8),
+  RENDER_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
 });
 
 export type Env = z.output<typeof EnvSchema>;

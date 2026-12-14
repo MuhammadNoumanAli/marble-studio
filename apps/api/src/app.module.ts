@@ -3,6 +3,7 @@ import { ConfigModule } from "@nestjs/config";
 import { validateEnv } from "./config/env.js";
 import { PrismaModule } from "./prisma/prisma.module.js";
 import { CamerasModule } from "./modules/cameras/cameras.module.js";
+import { RenderJobsModule } from "./modules/render-jobs/render-jobs.module.js";
 import { DashboardModule } from "./modules/dashboard/dashboard.module.js";
 import { HealthModule } from "./modules/health/health.module.js";
 import { MediaModule } from "./modules/media/media.module.js";
@@ -30,6 +31,7 @@ import { TracksModule } from "./modules/tracks/tracks.module.js";
     SimulationModule,
     TracksModule,
     CamerasModule,
+    RenderJobsModule,
     MediaModule,
     ObstaclesModule,
     SettingsModule,
