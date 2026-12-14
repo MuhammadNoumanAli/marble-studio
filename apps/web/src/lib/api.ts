@@ -7,6 +7,7 @@ import type {
   RaceParticipantInput,
   RaceSimulateInput,
   RaceUpdate,
+  RenderJobCreateInput,
   TrackCreate,
   TrackUpdate,
 } from "@marble-studio/shared-types";
@@ -22,6 +23,7 @@ import type {
   RaceParticipantsSaveResult,
   RaceRunSummary,
   RaceSummary,
+  RenderJobRecord,
   RunEventRecord,
   SeriesHeatRecord,
   TrackRecord,
@@ -162,6 +164,22 @@ export const api = {
       }),
     remove: (raceId: string) =>
       request<{ raceId: string }>(`/races/${raceId}/camera`, { method: "DELETE" }),
+  },
+  renderJobs: {
+    list: (raceId?: string) =>
+      request<RenderJobRecord[]>(
+        `/render-jobs${raceId ? `?raceId=${encodeURIComponent(raceId)}` : ""}`,
+      ),
+    get: (id: string) => request<RenderJobRecord>(`/render-jobs/${id}`),
+    create: (raceId: string, input: RenderJobCreateInput) =>
+      request<RenderJobRecord>(`/races/${raceId}/render-jobs`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    cancel: (id: string) =>
+      request<RenderJobRecord>(`/render-jobs/${id}/cancel`, { method: "POST" }),
+    logsUrl: (id: string) => `${API_ORIGIN}/api/render-jobs/${id}/logs`,
+    downloadUrl: (id: string) => `${API_ORIGIN}/api/render-jobs/${id}/download`,
   },
   media: {
     uploadGlb: (projectId: string, input: GlbUpload) =>

@@ -51,6 +51,12 @@ const CameraPage = lazy(() =>
   })),
 );
 
+const ProductionPage = lazy(() =>
+  import("@/features/production/production-page").then((module) => ({
+    default: module.ProductionPage,
+  })),
+);
+
 export function App() {
   return (
     <AppErrorBoundary>
@@ -117,7 +123,11 @@ export function App() {
           />
           <Route
             path="projects/:projectId/production"
-            element={<NotAvailablePage title="Video Production" phase="7–8" />}
+            element={
+              <Suspense fallback={<Skeleton className="h-96 w-full" />}>
+                <ProductionPage />
+              </Suspense>
+            }
           />
           <Route
             path="projects/:projectId/thumbnails"

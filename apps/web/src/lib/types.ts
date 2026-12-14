@@ -232,6 +232,43 @@ export interface GlbUploadResult {
   report: GlbValidationReport;
 }
 
+export interface RenderJobExportRecord {
+  relativePath: string;
+  bytes: number;
+  checksum: string;
+  durationSec: number;
+}
+
+/** A render job as presented by the API's render-jobs controller. */
+export interface RenderJobRecord {
+  id: string;
+  raceId: string;
+  projectId: string;
+  raceName: string;
+  projectName: string;
+  simulationRunId: string | null;
+  type: string;
+  preset: string;
+  width: number;
+  height: number;
+  fps: number;
+  status: string;
+  stage: string | null;
+  progress: number;
+  attempt: number;
+  maxAttempts: number;
+  workerId: string | null;
+  errorMessage: string | null;
+  queuedAt: string;
+  startedAt: string | null;
+  heartbeatAt: string | null;
+  finishedAt: string | null;
+  durationSec: number | null;
+  logsUrl: string;
+  downloadUrl: string | null;
+  export: RenderJobExportRecord | null;
+}
+
 export interface ApiErrorDetail {
   path: string;
   code: string;

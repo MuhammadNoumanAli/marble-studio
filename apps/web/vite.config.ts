@@ -24,6 +24,7 @@ export default defineConfig({
       input: {
         index: fileURLToPath(new URL("./index.html", import.meta.url)),
         bench: fileURLToPath(new URL("./bench.html", import.meta.url)),
+        render: fileURLToPath(new URL("./render.html", import.meta.url)),
       },
     },
   },
