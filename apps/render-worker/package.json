@@ -1,0 +1,27 @@
+{
+  "name": "@marble-studio/render-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "tsx src/main.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@marble-studio/camera-system": "workspace:*",
+    "@marble-studio/shared-types": "workspace:*",
+    "@marble-studio/simulation-core": "workspace:*",
+    "@playwright/test": "1.66.0",
+    "ffprobe-static": "3.1.0",
+    "ws": "8.18.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/ws": "8.18.1",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3"
+  }
+}
