@@ -15,6 +15,8 @@ const EnvSchema = z.object({
   /** Free-space guard applied before a render job is queued (docs/08 §8.15). */
   RENDER_MIN_FREE_GB: z.coerce.number().nonnegative().max(100_000).default(8),
   RENDER_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
+  /** Root of the licensed audio catalog (assets/audio by default). */
+  AUDIO_ASSETS_DIR: z.string().min(1).optional(),
 });
 
 export type Env = z.output<typeof EnvSchema>;

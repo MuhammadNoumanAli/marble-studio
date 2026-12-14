@@ -31,7 +31,8 @@
     "rxjs": "7.8.2",
     "socket.io": "4.8.4",
     "zod": "4.6.7",
-    "@marble-studio/obstacle-library": "workspace:*"
+    "@marble-studio/obstacle-library": "workspace:*",
+    "@marble-studio/audio-engine": "workspace:*"
   },
   "devDependencies": {
     "@nestjs/cli": "12.0.15",

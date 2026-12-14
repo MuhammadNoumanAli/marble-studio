@@ -1,6 +1,14 @@
 import { execSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +35,7 @@ const workerToken = "test-worker-token-5f2c8a91d4e7b306";
 
 let tempDir: string;
 let storageRoot: string;
+let audioCatalogRoot: string;
 let server: ChildProcess;
 let serverLog = "";
 
@@ -55,6 +64,40 @@ beforeAll(async () => {
   storageRoot = path.join(tempDir, "storage");
   mkdirSync(storageRoot, { recursive: true });
 
+  // Copy the generated audio manifest into a temp catalog and add an
+  // unlicensed entry so the licensing gate is exercised end to end.
+  const repoAudioRoot = path.resolve(apiRoot, "..", "..", "assets", "audio");
+  const repoManifestPath = path.join(repoAudioRoot, "manifest.json");
+  if (!existsSync(repoManifestPath)) {
+    throw new Error(`Audio manifest is missing at ${repoManifestPath}; run pnpm gen:audio`);
+  }
+  audioCatalogRoot = path.join(tempDir, "audio-catalog");
+  mkdirSync(path.join(audioCatalogRoot, "sfx"), { recursive: true });
+  copyFileSync(
+    path.join(repoAudioRoot, "sfx", "sfx-click.wav"),
+    path.join(audioCatalogRoot, "sfx", "sfx-click.wav"),
+  );
+  const audioManifest = JSON.parse(readFileSync(repoManifestPath, "utf8")) as {
+    version: number;
+    assets: Array<Record<string, unknown>>;
+  };
+  audioManifest.assets.push({
+    id: "music-unlicensed",
+    name: "Unlicensed Demo Loop",
+    kind: "music",
+    category: "race",
+    file: "sfx/sfx-click.wav",
+    durationSec: 0.05,
+    sampleRate: 48_000,
+    channels: 2,
+    license: null,
+  });
+  writeFileSync(
+    path.join(audioCatalogRoot, "manifest.json"),
+    JSON.stringify(audioManifest, null, 2),
+    "utf8",
+  );
+
   const databasePath = path.join(tempDir, "test.db").replaceAll("\\", "/");
   const normalizedStorage = storageRoot.replaceAll("\\", "/");
   const env: NodeJS.ProcessEnv = {
@@ -69,6 +112,7 @@ beforeAll(async () => {
     // CI and dev temp volumes can be smaller than the production 8 GB floor;
     // the default stays 8 GB for real deployments (docs/08 §8.15).
     RENDER_MIN_FREE_GB: "0",
+    AUDIO_ASSETS_DIR: audioCatalogRoot.replaceAll("\\", "/"),
   };
 
   run("pnpm exec prisma migrate deploy", env);
@@ -87,7 +131,7 @@ beforeAll(async () => {
     serverLog += chunk.toString();
   });
 
-  await waitForHealth(30_000);
+  await waitForHealth(90_000);
 });
 
 afterAll(async () => {
@@ -1673,6 +1717,76 @@ describe("Marble Studio API", () => {
     await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
   });
 
+  it("serves the licensed audio catalog and blocks unlicensed assets", async () => {
+    const catalog = await request(baseUrl).get("/api/audio/assets").expect(200);
+    expect(catalog.body.sampleRate).toBe(48_000);
+    expect(catalog.body.loudnessTargetLufs).toBe(-14);
+    const assets = catalog.body.assets as Array<{
+      id: string;
+      kind: string;
+      category: string;
+      selectable: boolean;
+      fileUrl: string;
+      license: { name: string } | null;
+    }>;
+    const click = assets.find((asset) => asset.id === "sfx-click");
+    expect(click).toMatchObject({
+      id: "sfx-click",
+      kind: "sfx",
+      category: "click",
+      selectable: true,
+      fileUrl: "/api/audio/assets/sfx-click/file",
+    });
+    expect(click?.license?.name).toBe("CC0-1.0");
+    for (const id of [
+      "music-intro-drift",
+      "music-race-drive",
+      "music-outro-calm",
+      "sfx-countdown",
+      "sfx-go",
+      "sfx-elimination",
+      "sfx-finish",
+      "sfx-winner",
+      "sfx-celebration",
+    ]) {
+      const asset = assets.find((entry) => entry.id === id);
+      expect(asset?.selectable, id).toBe(true);
+      expect(asset?.license?.name, id).toBe("CC0-1.0");
+    }
+    const unlicensed = assets.find((asset) => asset.id === "music-unlicensed");
+    expect(unlicensed?.selectable).toBe(false);
+    expect(unlicensed?.license).toBeNull();
+
+    const fileResponse = await fetch(`${baseUrl}/api/audio/assets/sfx-click/file`);
+    expect(fileResponse.status).toBe(200);
+    expect(fileResponse.headers.get("content-type")).toBe("audio/wav");
+    expect(fileResponse.headers.get("accept-ranges")).toBe("bytes");
+    const wav = Buffer.from(await fileResponse.arrayBuffer());
+    expect(wav.subarray(0, 4).toString("ascii")).toBe("RIFF");
+    expect(wav.subarray(8, 12).toString("ascii")).toBe("WAVE");
+    expect(wav.byteLength).toBeGreaterThan(44);
+
+    const range = await fetch(`${baseUrl}/api/audio/assets/sfx-click/file`, {
+      headers: { Range: "bytes=0-11" },
+    });
+    expect(range.status).toBe(206);
+    expect(range.headers.get("content-range")).toBe(`bytes 0-11/${wav.byteLength}`);
+    const rangeBytes = Buffer.from(await range.arrayBuffer());
+    expect(rangeBytes.byteLength).toBe(12);
+    expect(rangeBytes.subarray(0, 4).toString("ascii")).toBe("RIFF");
+
+    const head = await fetch(`${baseUrl}/api/audio/assets/sfx-click/file`, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-length")).toBe(String(wav.byteLength));
+
+    await request(baseUrl).get("/api/audio/assets/music-unlicensed/file").expect(403);
+    await request(baseUrl).get("/api/audio/assets/not-an-asset/file").expect(404);
+    await request(baseUrl)
+      .get("/api/audio/assets/sfx-click/file")
+      .set("Range", "bytes=999999-")
+      .expect(416);
+  });
+
   it("queues, claims and completes a render job with protected trace ranges and downloads", async () => {
     const project = await request(baseUrl)
       .post("/api/projects")
@@ -1768,6 +1882,41 @@ describe("Marble Studio API", () => {
       .expect(201);
     expect(simulation.body.status).toBe("COMPLETED");
 
+    // Phase 8 options are validated and the licensing gate rejects unlicensed
+    // or unknown audio selections before a job is queued.
+    await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({ preset: "DRAFT", options: { filename: "../escape" } })
+      .expect(400);
+    await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({ preset: "DRAFT", options: { audio: { unknownKey: true } } })
+      .expect(400);
+    const unknownTrack = await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({ preset: "DRAFT", options: { audio: { raceTrackId: "not-a-track" } } })
+      .expect(400);
+    expect(unknownTrack.body.message).toContain("AUDIO_ASSET_UNKNOWN");
+    const unlicensedTrack = await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({ preset: "DRAFT", options: { audio: { raceTrackId: "music-unlicensed" } } })
+      .expect(400);
+    expect(unlicensedTrack.body.message).toContain("AUDIO_ASSET_UNLICENSED");
+    const wrongSlot = await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({ preset: "DRAFT", options: { audio: { introTrackId: "music-race-drive" } } })
+      .expect(400);
+    expect(wrongSlot.body.message).toContain("AUDIO_ASSET_CATEGORY");
+    // A muted, unlicensed selection is still refused.
+    const mutedUnlicensed = await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({
+        preset: "DRAFT",
+        options: { audio: { music: false, sfx: false, raceTrackId: "music-unlicensed" } },
+      })
+      .expect(400);
+    expect(mutedUnlicensed.body.message).toContain("AUDIO_ASSET_UNLICENSED");
+
     const created = await request(baseUrl)
       .post(`/api/races/${raceId}/render-jobs`)
       .send({ preset: "DRAFT" })
@@ -1786,6 +1935,28 @@ describe("Marble Studio API", () => {
       attempt: 0,
       downloadUrl: null,
       export: null,
+    });
+    expect(created.body.options).toEqual({
+      overlays: {
+        title: true,
+        leaderboard: true,
+        eliminations: true,
+        labels: true,
+        winner: true,
+        intro: true,
+        outro: true,
+      },
+      audio: {
+        music: true,
+        sfx: true,
+        introTrackId: null,
+        raceTrackId: null,
+        outroTrackId: null,
+        musicVolume: 0.55,
+        sfxVolume: 0.8,
+        ducking: true,
+      },
+      filename: null,
     });
     expect(created.body.simulationRunId).toBe(simulation.body.id);
     expect(created.body.logsUrl).toBe(`/api/render-jobs/${jobId}/logs`);
@@ -1822,6 +1993,11 @@ describe("Marble Studio API", () => {
         preset: string;
         expectedFrames: number;
         fps: number;
+        options: {
+          overlays: Record<string, boolean>;
+          audio: Record<string, unknown>;
+          filename: string | null;
+        };
       };
       run: {
         id: string;
@@ -1839,6 +2015,8 @@ describe("Marble Studio API", () => {
     };
     expect(claim.job.id).toBe(jobId);
     expect(claim.job.preset).toBe("DRAFT");
+    expect(claim.job.options).toEqual(created.body.options);
+    expect(claim.job.options.audio.music).toBe(true);
     expect(claim.job.expectedFrames).toBeGreaterThan(0);
     expect(claim.job.expectedFrames).toBe(claim.run.expectedFrames);
     expect(claim.job.pageToken).toMatch(/^[0-9a-f]{64}$/);
@@ -2029,7 +2207,7 @@ describe("Marble Studio API", () => {
     // SHORTS is vertical; a long-form override downgrades it to STANDARD.
     const second = await request(baseUrl)
       .post(`/api/races/${raceId}/render-jobs`)
-      .send({ preset: "SHORTS", type: "LONG_FORM" })
+      .send({ preset: "SHORTS", type: "LONG_FORM", options: { filename: "Cancel Me" } })
       .expect(201);
     expect(second.body).toMatchObject({
       preset: "STANDARD",
@@ -2037,6 +2215,7 @@ describe("Marble Studio API", () => {
       width: 1920,
       height: 1080,
       status: "QUEUED",
+      options: { filename: "Cancel Me" },
     });
     const cancelled = await request(baseUrl)
       .post(`/api/render-jobs/${second.body.id}/cancel`)
@@ -2045,9 +2224,145 @@ describe("Marble Studio API", () => {
     expect(cancelled.body.finishedAt).not.toBeNull();
     await request(baseUrl).post(`/api/render-jobs/${second.body.id}/cancel`).expect(409);
 
+    // A silent job with custom overlays and filename flows through the worker
+    // protocol and exports under the requested filename.
+    const third = await request(baseUrl)
+      .post(`/api/races/${raceId}/render-jobs`)
+      .send({
+        preset: "DRAFT",
+        options: {
+          filename: "Final Cut",
+          overlays: { labels: false },
+          audio: { music: false, sfx: false },
+        },
+      })
+      .expect(201);
+    const thirdId = third.body.id as string;
+    expect(third.body.options).toMatchObject({
+      filename: "Final Cut",
+      overlays: { labels: false, title: true, leaderboard: true },
+      audio: { music: false, sfx: false, introTrackId: null, ducking: true },
+    });
+    const thirdClaim = await request(baseUrl)
+      .post("/api/internal/jobs/claim")
+      .set("x-worker-token", workerToken)
+      .send({ workerId: "worker-c" })
+      .expect(201);
+    expect(thirdClaim.body.job.id).toBe(thirdId);
+    expect(thirdClaim.body.job.options).toMatchObject({
+      filename: "Final Cut",
+      overlays: { labels: false },
+      audio: { music: false, sfx: false },
+    });
+    const customBytes = Buffer.from("fake mp4 payload for the custom filename export");
+    const customChecksum = createHash("sha256").update(customBytes).digest("hex");
+    const customRelativePath = `exports/render-test/${thirdId}-final.mp4`;
+    writeFileSync(path.join(storageRoot, ...customRelativePath.split("/")), customBytes);
+    const thirdDurationSec = thirdClaim.body.job.expectedFrames / thirdClaim.body.job.fps;
+    await request(baseUrl)
+      .post(`/api/internal/jobs/${thirdId}/status`)
+      .set("x-worker-token", workerToken)
+      .send({
+        workerId: "worker-c",
+        status: "COMPLETED",
+        stage: "COMPLETED",
+        output: {
+          relativePath: customRelativePath,
+          bytes: customBytes.byteLength,
+          checksum: customChecksum,
+          durationSec: thirdDurationSec,
+          width: third.body.width,
+          height: third.body.height,
+          fps: third.body.fps,
+          format: "mp4",
+        },
+      })
+      .expect(201);
+    const customDownload = await fetch(`${baseUrl}/api/render-jobs/${thirdId}/download`);
+    expect(customDownload.status).toBe(200);
+    expect(customDownload.headers.get("content-disposition")).toContain("Final Cut.mp4");
+    expect(Buffer.from(await customDownload.arrayBuffer()).byteLength).toBe(customBytes.byteLength);
+
+    // Export records, checksums, totals and deletion through the storage API.
+    const exportsList = await request(baseUrl)
+      .get(`/api/exports?projectId=${projectId}`)
+      .expect(200);
+    expect(exportsList.body.totals).toEqual({
+      count: 2,
+      bytes: exportBytes.byteLength + customBytes.byteLength,
+    });
+    const exportRecords = exportsList.body.exports as Array<{
+      id: string;
+      renderJobId: string;
+      raceId: string;
+      raceName: string;
+      projectId: string;
+      projectName: string;
+      relativePath: string;
+      format: string;
+      width: number;
+      height: number;
+      fps: number;
+      durationSec: number;
+      bytes: number;
+      checksum: string;
+      downloadUrl: string;
+    }>;
+    expect(exportRecords).toHaveLength(2);
+    const firstExport = exportRecords.find((row) => row.renderJobId === jobId);
+    expect(firstExport).toMatchObject({
+      raceId,
+      raceName: "Render Sprint",
+      projectId,
+      projectName: "Render Project",
+      relativePath,
+      format: "mp4",
+      width: 1280,
+      height: 720,
+      fps: 30,
+      durationSec,
+      bytes: exportBytes.byteLength,
+      checksum: exportChecksum,
+      downloadUrl: `/api/render-jobs/${jobId}/download`,
+    });
+    const emptyProject = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Empty Export Project" })
+      .expect(201);
+    const emptyExports = await request(baseUrl)
+      .get(`/api/exports?projectId=${emptyProject.body.id}`)
+      .expect(200);
+    expect(emptyExports.body).toEqual({ exports: [], totals: { count: 0, bytes: 0 } });
+    await request(baseUrl).delete(`/api/projects/${emptyProject.body.id}`).expect(200);
+
+    const deletedExport = await request(baseUrl)
+      .delete(`/api/exports/${firstExport!.id}`)
+      .expect(200);
+    expect(deletedExport.body).toEqual({ ok: true, id: firstExport!.id, fileRemoved: true });
+    expect(existsSync(path.join(storageRoot, ...relativePath.split("/")))).toBe(false);
+    await request(baseUrl).delete(`/api/exports/${firstExport!.id}`).expect(404);
+    const exportsAfterDelete = await request(baseUrl)
+      .get(`/api/exports?projectId=${projectId}`)
+      .expect(200);
+    expect(exportsAfterDelete.body.totals).toEqual({
+      count: 1,
+      bytes: customBytes.byteLength,
+    });
+    expect(
+      (exportsAfterDelete.body.exports as Array<{ renderJobId: string }>).map(
+        (row) => row.renderJobId,
+      ),
+    ).toEqual([thirdId]);
+    const jobAfterDelete = await request(baseUrl).get(`/api/render-jobs/${jobId}`).expect(200);
+    expect(jobAfterDelete.body.export).toBeNull();
+    expect(jobAfterDelete.body.downloadUrl).toBeNull();
+    expect(jobAfterDelete.body.status).toBe("COMPLETED");
+    await request(baseUrl).get(`/api/render-jobs/${jobId}/download`).expect(409);
+
     const jobsAfter = await request(baseUrl).get(`/api/render-jobs?raceId=${raceId}`).expect(200);
     expect(jobsAfter.body.map((row: { status: string }) => row.status).sort()).toEqual([
       "CANCELLED",
+      "COMPLETED",
       "COMPLETED",
     ]);
 

@@ -8,6 +8,7 @@ export interface ResolvedFile {
   bytes: number;
   checksum: string | null;
   name: string;
+  contentType?: string;
 }
 
 /**

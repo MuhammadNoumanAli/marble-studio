@@ -16,15 +16,21 @@ import {
   RenderExportSchema,
   expectedRenderFrames,
   isActiveRenderStatus,
+  normalizeRenderJobOptions,
+  parseStoredRenderJobOptions,
+  renderJobHasAudio,
   resolveRenderSettings,
   type RenderClaim,
   type RenderExport,
   type RenderJobCreate,
   type RenderJobLog,
+  type RenderJobOptions,
   type RenderWorkerStatus,
 } from "@marble-studio/shared-types";
+import { AudioPlanError, resolveAudioPlan } from "@marble-studio/audio-engine";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { RealtimeGateway } from "../realtime/realtime.gateway.js";
+import { AudioCatalogService } from "../audio/audio-catalog.service.js";
 
 const STALE_HEARTBEAT_MS = 30_000;
 const MAX_LOG_BYTES = 5_000_000;
@@ -53,6 +59,7 @@ interface JobRow {
   logsPath: string | null;
   outputPath: string | null;
   errorMessage: string | null;
+  optionsJson: string;
   queuedAt: Date;
   startedAt: Date | null;
   heartbeatAt: Date | null;
@@ -102,6 +109,7 @@ export class RenderJobsService {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly realtime: RealtimeGateway,
+    private readonly audioCatalog: AudioCatalogService,
   ) {}
 
   private storageRoot(): string {
@@ -203,6 +211,9 @@ export class RenderJobsService {
     }
     this.assertDiskSpace();
 
+    const options = normalizeRenderJobOptions(input.options);
+    await this.assertAudioOptions(options);
+
     const job = (await this.prisma.renderJob.create({
       data: {
         raceId,
@@ -213,6 +224,7 @@ export class RenderJobsService {
         height: settings.height,
         fps: settings.fps,
         status: "QUEUED",
+        optionsJson: JSON.stringify(options),
         maxAttempts: Number(this.config.get<string>("RENDER_MAX_ATTEMPTS") ?? "3") || 3,
       },
       include: this.jobInclude(),
@@ -254,6 +266,29 @@ export class RenderJobsService {
       throw new ServiceUnavailableException(
         `The storage root could not be measured: ${error instanceof Error ? error.message : String(error)}`,
       );
+    }
+  }
+
+  /**
+   * Enforces the audio licensing gate at queue time so an unlicensed or
+   * unknown selection never travels to a worker. When both music and SFX are
+   * muted and no track is named, no catalog access is required.
+   */
+  private async assertAudioOptions(options: RenderJobOptions): Promise<void> {
+    const explicitTrack = Boolean(
+      options.audio.introTrackId || options.audio.raceTrackId || options.audio.outroTrackId,
+    );
+    if (!renderJobHasAudio(options) && !explicitTrack) {
+      return;
+    }
+    const manifest = await this.audioCatalog.loadManifest();
+    try {
+      resolveAudioPlan(manifest, options.audio);
+    } catch (error) {
+      if (error instanceof AudioPlanError) {
+        throw new BadRequestException(`${error.code}: ${error.message}`);
+      }
+      throw error;
     }
   }
 
@@ -647,11 +682,13 @@ export class RenderJobsService {
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "")
         .slice(0, 60) || "race";
+    const options = parseStoredRenderJobOptions(job.optionsJson);
+    const requested = options.filename?.trim().replace(/\.mp4$/i, "");
     return {
       path: target,
       bytes: info.size,
       checksum: job.export.checksum,
-      name: `${slug}-${id}.mp4`,
+      name: requested ? `${requested}.mp4` : `${slug}-${id}.mp4`,
     };
   }
 
@@ -756,6 +793,7 @@ export class RenderJobsService {
         logsPath: job.logsPath,
         pageToken: token,
         tokenExpiresAt: job.pageTokenExpiresAt?.toISOString() ?? null,
+        options: parseStoredRenderJobOptions(job.optionsJson),
       },
       run: {
         id: run.id,
@@ -850,6 +888,7 @@ export class RenderJobsService {
       heartbeatAt: job.heartbeatAt,
       finishedAt: job.finishedAt,
       durationSec: run?.durationTicks ? run.durationTicks / 60 : null,
+      options: parseStoredRenderJobOptions(job.optionsJson),
       logsUrl: `/api/render-jobs/${job.id}/logs`,
       downloadUrl: job.export ? `/api/render-jobs/${job.id}/download` : null,
       export: job.export

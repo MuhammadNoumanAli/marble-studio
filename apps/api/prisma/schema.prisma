@@ -203,6 +203,7 @@ model RenderJob {
   logsPath           String?
   outputPath         String?
   errorMessage       String?
+  optionsJson        String    @default("{}")
   queuedAt           DateTime  @default(now())
   startedAt          DateTime?
   heartbeatAt        DateTime?
