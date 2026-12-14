@@ -9,6 +9,9 @@ import {
   RenderWorkerStatusSchema,
   expectedRenderFrames,
   isActiveRenderStatus,
+  normalizeRenderJobOptions,
+  parseStoredRenderJobOptions,
+  renderJobHasAudio,
   resolveRenderSettings,
 } from "./render.js";
 
@@ -70,6 +73,73 @@ describe("render job schemas", () => {
     expect(RenderJobCreateSchema.parse({})).toEqual({ preset: "DRAFT" });
     expect(RenderJobCreateSchema.parse({ preset: "FINAL" })).toEqual({ preset: "FINAL" });
     expect(RenderJobCreateSchema.safeParse({ preset: "DRAFT", type: "SHORTS" }).success).toBe(true);
+  });
+
+  it("validates Phase 8 job options without changing the default create output", () => {
+    expect(RenderJobCreateSchema.parse({})).toEqual({ preset: "DRAFT" });
+    const parsed = RenderJobCreateSchema.parse({
+      preset: "STANDARD",
+      options: { audio: { music: false, musicVolume: 0.4 }, filename: "my-race" },
+    });
+    expect(parsed.options).toEqual({
+      overlays: {
+        title: true,
+        leaderboard: true,
+        eliminations: true,
+        labels: true,
+        winner: true,
+        intro: true,
+        outro: true,
+      },
+      audio: {
+        music: false,
+        sfx: true,
+        introTrackId: null,
+        raceTrackId: null,
+        outroTrackId: null,
+        musicVolume: 0.4,
+        sfxVolume: 0.8,
+        ducking: true,
+      },
+      filename: "my-race",
+    });
+    expect(RenderJobCreateSchema.safeParse({ options: { filename: "../escape" } }).success).toBe(
+      false,
+    );
+    expect(
+      RenderJobCreateSchema.safeParse({ options: { audio: { musicVolume: 2 } } }).success,
+    ).toBe(false);
+    expect(RenderJobCreateSchema.safeParse({ options: { extra: true } }).success).toBe(false);
+  });
+
+  it("normalizes options and handles stored JSON safely", () => {
+    expect(normalizeRenderJobOptions(undefined)).toEqual({
+      overlays: {
+        title: true,
+        leaderboard: true,
+        eliminations: true,
+        labels: true,
+        winner: true,
+        intro: true,
+        outro: true,
+      },
+      audio: {
+        music: true,
+        sfx: true,
+        introTrackId: null,
+        raceTrackId: null,
+        outroTrackId: null,
+        musicVolume: 0.55,
+        sfxVolume: 0.8,
+        ducking: true,
+      },
+      filename: null,
+    });
+    expect(parseStoredRenderJobOptions("{}").filename).toBeNull();
+    expect(parseStoredRenderJobOptions("not json").audio.music).toBe(true);
+    const options = normalizeRenderJobOptions({ audio: { music: false, sfx: false } });
+    expect(renderJobHasAudio(options)).toBe(false);
+    expect(renderJobHasAudio(normalizeRenderJobOptions({ audio: { sfx: false } }))).toBe(true);
   });
 
   it("rejects unknown presets, unknown keys and malformed run ids", () => {

@@ -1,0 +1,159 @@
+{
+  "version": 1,
+  "assets": [
+    {
+      "id": "music-intro-drift",
+      "name": "Synthetic Drift (intro bed)",
+      "kind": "music",
+      "category": "intro",
+      "file": "music/music-intro-drift.wav",
+      "durationSec": 4,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    },
+    {
+      "id": "music-race-drive",
+      "name": "Synthetic Drive (race bed)",
+      "kind": "music",
+      "category": "race",
+      "file": "music/music-race-drive.wav",
+      "durationSec": 8,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    },
+    {
+      "id": "music-race-arcade",
+      "name": "Synthetic Arcade (race bed)",
+      "kind": "music",
+      "category": "race",
+      "file": "music/music-race-arcade.wav",
+      "durationSec": 8,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    },
+    {
+      "id": "music-outro-calm",
+      "name": "Synthetic Calm (outro bed)",
+      "kind": "music",
+      "category": "outro",
+      "file": "music/music-outro-calm.wav",
+      "durationSec": 6,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    },
+    {
+      "id": "sfx-countdown",
+      "name": "Countdown beep",
+      "kind": "sfx",
+      "category": "countdown",
+      "file": "sfx/sfx-countdown.wav",
+      "durationSec": 0.25,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    },
+    {
+      "id": "sfx-go",
+      "name": "Go signal",
+      "kind": "sfx",
+      "category": "go",
+      "file": "sfx/sfx-go.wav",
+      "durationSec": 0.5,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    },
+    {
+      "id": "sfx-elimination",
+      "name": "Elimination sweep",
+      "kind": "sfx",
+      "category": "elimination",
+      "file": "sfx/sfx-elimination.wav",
+      "durationSec": 0.6,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    },
+    {
+      "id": "sfx-finish",
+      "name": "Finish chime",
+      "kind": "sfx",
+      "category": "finish",
+      "file": "sfx/sfx-finish.wav",
+      "durationSec": 0.6,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    },
+    {
+      "id": "sfx-winner",
+      "name": "Winner fanfare",
+      "kind": "sfx",
+      "category": "winner",
+      "file": "sfx/sfx-winner.wav",
+      "durationSec": 2,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    },
+    {
+      "id": "sfx-celebration",
+      "name": "Celebration shimmer",
+      "kind": "sfx",
+      "category": "celebration",
+      "file": "sfx/sfx-celebration.wav",
+      "durationSec": 2.5,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    },
+    {
+      "id": "sfx-click",
+      "name": "Click cue (sync fixture)",
+      "kind": "sfx",
+      "category": "click",
+      "file": "sfx/sfx-click.wav",
+      "durationSec": 0.05,
+      "sampleRate": 48000,
+      "channels": 2,
+      "license": {
+        "name": "CC0-1.0",
+        "source": "Procedurally synthesised by scripts/gen-audio.ts (no third-party recordings)"
+      }
+    }
+  ]
+}

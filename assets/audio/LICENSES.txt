@@ -1,0 +1,15 @@
+Audio assets in this directory are generated, not hand-edited.
+Do not edit the WAV files; run "pnpm gen:audio" instead.
+
+Sound sources
+  Every music bed and sound effect is a deterministic procedural synthesis
+  produced by scripts/gen-audio.ts using plain oscillator, envelope and
+  filtering math. No third-party recordings, samples or melodies are used.
+
+License
+  All generated assets are released under CC0-1.0 (public domain dedication)
+  and each manifest entry records this license. The audio manager refuses to
+  select or export any asset without a license record (docs/02 §2.6, docs/05 §K).
+
+Output
+  48 kHz stereo 16-bit PCM WAV in music/ and sfx/, described by manifest.json.

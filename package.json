@@ -9,11 +9,11 @@
     "node": ">=22.12.0 <25"
   },
   "scripts": {
-    "dev": "pnpm build:packages && pnpm --parallel --stream -r --filter @marble-studio/shared-types --filter @marble-studio/obstacle-library --filter @marble-studio/simulation-core --filter @marble-studio/physics-engine --filter @marble-studio/race-engine --filter @marble-studio/three-engine --filter @marble-studio/camera-system --filter @marble-studio/ui --filter @marble-studio/api --filter @marble-studio/web dev",
+    "dev": "pnpm build:packages && pnpm --parallel --stream -r --filter @marble-studio/shared-types --filter @marble-studio/obstacle-library --filter @marble-studio/simulation-core --filter @marble-studio/physics-engine --filter @marble-studio/race-engine --filter @marble-studio/three-engine --filter @marble-studio/camera-system --filter @marble-studio/audio-engine --filter @marble-studio/ui --filter @marble-studio/api --filter @marble-studio/web dev",
     "dev:api": "pnpm --filter @marble-studio/api dev",
     "dev:web": "pnpm --filter @marble-studio/web dev",
     "build": "pnpm -r build",
-    "build:packages": "pnpm --filter @marble-studio/shared-types --filter @marble-studio/obstacle-library --filter @marble-studio/simulation-core --filter @marble-studio/physics-engine --filter @marble-studio/race-engine --filter @marble-studio/three-engine --filter @marble-studio/camera-system --filter @marble-studio/ui build",
+    "build:packages": "pnpm --filter @marble-studio/shared-types --filter @marble-studio/obstacle-library --filter @marble-studio/simulation-core --filter @marble-studio/physics-engine --filter @marble-studio/race-engine --filter @marble-studio/three-engine --filter @marble-studio/camera-system --filter @marble-studio/audio-engine --filter @marble-studio/ui build",
     "typecheck": "pnpm -r typecheck",
     "lint": "eslint .",
     "format:check": "prettier --check .",
@@ -24,11 +24,13 @@
     "db:seed": "pnpm --filter @marble-studio/api db:seed",
     "gen:countries": "tsx scripts/gen-countries.ts",
     "gen:flags": "tsx scripts/gen-flags.ts",
+    "gen:audio": "tsx scripts/gen-audio.ts",
     "check:flags": "tsx scripts/check-flags.ts",
     "probe:ffmpeg": "tsx scripts/probe-ffmpeg.ts",
     "probe:webgl": "tsx scripts/probe-webgl.ts",
     "bench:sim": "tsx scripts/benchmark-sim.ts",
     "poc:segmentation": "tsx scripts/poc-segmentation.ts",
+    "verify:audio": "tsx scripts/verify-audio.ts",
     "check:disk": "tsx scripts/check-disk.ts"
   },
   "devDependencies": {
