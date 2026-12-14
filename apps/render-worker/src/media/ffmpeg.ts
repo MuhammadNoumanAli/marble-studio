@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { open, readFile, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { renderMixArgs, type MixGraph } from "@marble-studio/audio-engine";
 import { runProcess, spawnLoggedProcess, type LoggedProcess } from "../process.js";
 
 const require = createRequire(import.meta.url);
@@ -14,6 +15,11 @@ export interface EncoderSelection {
   /** Human-readable verification result stored in the job manifest. */
   verification: string;
   qualityArgs: readonly string[];
+  /** Functional-test result: frames encoded per wall-clock second. */
+  encodeFps: number;
+  testFrames: number;
+  testMs: number;
+  testedAt: string;
 }
 
 export interface MediaProbe {
@@ -28,6 +34,16 @@ export interface MediaProbe {
   durationSec: number | null;
 }
 
+export interface ExportAudioValidation {
+  codec: string;
+  profile: string;
+  sampleRate: number;
+  channels: number;
+  startTime: number;
+  durationSec: number;
+  streamCount: number;
+}
+
 export interface ExportValidation {
   bytes: number;
   sha256: string;
@@ -40,6 +56,41 @@ export interface ExportValidation {
   pixFmt: string;
   moovOffset: number;
   mdatOffset: number;
+  streamCount: number;
+  audio: ExportAudioValidation | null;
+}
+
+export interface ExportProbeStream {
+  index: number;
+  codecType: string;
+  codecName: string;
+  profile: string | null;
+  pixFmt: string | null;
+  width: number | null;
+  height: number | null;
+  avgFrameRate: number | null;
+  rFrameRate: number | null;
+  nbReadFrames: number | null;
+  durationSec: number | null;
+  startTime: number | null;
+  sampleRate: number | null;
+  channels: number | null;
+}
+
+export interface ExportProbe {
+  streams: ExportProbeStream[];
+  formatDurationSec: number | null;
+  formatStartTime: number | null;
+}
+
+export interface AudioMixResult {
+  file: string;
+  bytes: number;
+  sha256: string;
+  durationSec: number;
+  sampleRate: number;
+  channels: number;
+  codec: string;
 }
 
 export interface SegmentProbe {
@@ -151,7 +202,13 @@ async function testEncoder(
   width: number,
   height: number,
   fps: number,
-): Promise<string | null> {
+): Promise<{
+  verification: string;
+  encodeFps: number;
+  testFrames: number;
+  testMs: number;
+  testedAt: string;
+} | null> {
   const target = path.join(workingDir, `probe-${encoder}.mp4`);
   const args = [
     "-hide_banner",
@@ -170,7 +227,9 @@ async function testEncoder(
     "yuv420p",
     target,
   ];
+  const startedAt = Date.now();
   const result = await runProcess(ffmpegPath, args, { timeoutMs: 20_000 }).catch(() => null);
+  const testMs = Math.max(1, Date.now() - startedAt);
   if (!result || result.code !== 0) {
     return null;
   }
@@ -184,7 +243,16 @@ async function testEncoder(
   ) {
     return null;
   }
-  return `${encoder}: 30/30 frames ${width}x${height} ${probe.pixFmt} at ${new Date().toISOString()}`;
+  const testFrames = 30;
+  const encodeFps = Math.round((testFrames * 1000 * 10) / testMs) / 10;
+  const testedAt = new Date().toISOString();
+  return {
+    verification: `${encoder}: ${testFrames}/30 frames ${width}x${height} ${probe.pixFmt}, ${encodeFps} fps (${testMs} ms) at ${testedAt}`,
+    encodeFps,
+    testFrames,
+    testMs,
+    testedAt,
+  };
 }
 
 /**
@@ -225,8 +293,16 @@ export async function selectEncoder(options: {
       options.fps,
     );
     if (verification) {
-      options.log(`Encoder verified: ${verification}`);
-      return { name: encoder, verification, qualityArgs: ENCODER_QUALITY[encoder] };
+      options.log(`Encoder verified: ${verification.verification}`);
+      return {
+        name: encoder,
+        verification: verification.verification,
+        qualityArgs: ENCODER_QUALITY[encoder],
+        encodeFps: verification.encodeFps,
+        testFrames: verification.testFrames,
+        testMs: verification.testMs,
+        testedAt: verification.testedAt,
+      };
     }
     options.log(`Encoder ${encoder} failed its functional test`);
     if (options.preference !== "auto") {
@@ -463,42 +539,71 @@ function concatLine(file: string): string {
   return `file '${file.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`;
 }
 
+export interface MuxAudioSource {
+  file: string;
+  bitrate: string;
+}
+
+/** AAC bitrate by preset (docs/08 §8.7.6): Draft 128 kb/s, others 192 kb/s. */
+export function audioBitrateForPreset(preset: string): string {
+  return preset === "DRAFT" ? "128k" : "192k";
+}
+
+/**
+ * Appends the shared video/audio mapping arguments. Both mux variants use the
+ * exact same video settings; they differ only in audio mapping, and the silent
+ * variant has no audio input at all (docs/08 §8.7.5).
+ */
+function appendMuxOutputArgs(args: string[], audio: MuxAudioSource | null | undefined): void {
+  if (audio) {
+    args.push(
+      "-map",
+      "0:v:0",
+      "-map",
+      "1:a:0",
+      "-c:v",
+      "copy",
+      "-tag:v",
+      "avc1",
+      "-c:a",
+      "aac",
+      "-b:a",
+      audio.bitrate,
+      "-ar",
+      "48000",
+      "-movflags",
+      "+faststart",
+    );
+    return;
+  }
+  args.push("-map", "0:v:0", "-an", "-c:v", "copy", "-tag:v", "avc1", "-movflags", "+faststart");
+}
+
 export async function concatTsToMp4(options: {
   ffmpegPath: string;
   segments: readonly string[];
   listFile: string;
   output: string;
+  audio?: MuxAudioSource | null;
   log: (line: string) => void;
 }): Promise<void> {
   await writeFile(options.listFile, `${options.segments.map(concatLine).join("\n")}\n`, "utf8");
-  const args = [
-    "-hide_banner",
-    "-y",
-    "-f",
-    "concat",
-    "-safe",
-    "0",
-    "-i",
-    options.listFile,
-    "-map",
-    "0:v:0",
-    "-an",
-    "-c:v",
-    "copy",
-    "-tag:v",
-    "avc1",
-    "-movflags",
-    "+faststart",
-    options.output,
-  ];
-  const result = await runProcess(options.ffmpegPath, args, { timeoutMs: 120_000 });
+  const args = ["-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", options.listFile];
+  if (options.audio) {
+    args.push("-i", options.audio.file);
+  }
+  appendMuxOutputArgs(args, options.audio);
+  args.push(options.output);
+  const result = await runProcess(options.ffmpegPath, args, { timeoutMs: 300_000 });
   if (result.code !== 0) {
     throw new MediaError(
       "REMUX_FAILED",
       `Remuxing the TS segments failed: ${result.stderr.trim().slice(-2000) || "no output"}`,
     );
   }
-  options.log(`Remuxed ${options.segments.length} TS segments to ${path.basename(options.output)}`);
+  options.log(
+    `Remuxed ${options.segments.length} TS segments${options.audio ? " with mixed audio" : " without audio"} to ${path.basename(options.output)}`,
+  );
 }
 
 /** Concatenates raw Annex-B segments and copies the video bitstream into MP4. */
@@ -508,6 +613,7 @@ export async function concatAnnexBToMp4(options: {
   combinedFile: string;
   output: string;
   fps: number;
+  audio?: MuxAudioSource | null;
   log: (line: string) => void;
 }): Promise<void> {
   const handle = await open(options.combinedFile, "w");
@@ -529,18 +635,13 @@ export async function concatAnnexBToMp4(options: {
     String(options.fps),
     "-i",
     options.combinedFile,
-    "-map",
-    "0:v:0",
-    "-an",
-    "-c:v",
-    "copy",
-    "-tag:v",
-    "avc1",
-    "-movflags",
-    "+faststart",
-    options.output,
   ];
-  const result = await runProcess(options.ffmpegPath, args, { timeoutMs: 120_000 });
+  if (options.audio) {
+    args.push("-i", options.audio.file);
+  }
+  appendMuxOutputArgs(args, options.audio);
+  args.push(options.output);
+  const result = await runProcess(options.ffmpegPath, args, { timeoutMs: 300_000 });
   if (result.code !== 0) {
     throw new MediaError(
       "REMUX_FAILED",
@@ -548,8 +649,141 @@ export async function concatAnnexBToMp4(options: {
     );
   }
   options.log(
-    `Remuxed ${options.segments.length} Annex-B segments to ${path.basename(options.output)}`,
+    `Remuxed ${options.segments.length} Annex-B segments${options.audio ? " with mixed audio" : " without audio"} to ${path.basename(options.output)}`,
   );
+}
+
+/** Runs the FFmpeg mix graph once and validates the resulting 48 kHz stereo WAV. */
+export async function mixAudioToWav(options: {
+  ffmpegPath: string;
+  ffprobePath: string;
+  graph: MixGraph;
+  output: string;
+  timeoutMs?: number;
+}): Promise<AudioMixResult> {
+  const args = renderMixArgs(options.graph, options.output);
+  const result = await runProcess(options.ffmpegPath, args, {
+    timeoutMs: options.timeoutMs ?? 180_000,
+  });
+  if (result.code !== 0 || result.timedOut) {
+    throw new MediaError(
+      "AUDIO_MIX_FAILED",
+      `Mixing the audio timeline failed: ${
+        result.timedOut ? "timed out" : result.stderr.trim().slice(-2000) || `exit ${result.code}`
+      }`,
+    );
+  }
+  const probeArgs = [
+    "-v",
+    "error",
+    "-select_streams",
+    "a:0",
+    "-show_entries",
+    "stream=codec_name,sample_rate,channels,duration",
+    "-of",
+    "json",
+    options.output,
+  ];
+  const probeResult = await runProcess(options.ffprobePath, probeArgs, { timeoutMs: 30_000 });
+  if (probeResult.code !== 0) {
+    throw new MediaError(
+      "AUDIO_MIX_INVALID",
+      `The mixed audio could not be probed: ${probeResult.stderr.trim() || "no output"}`,
+    );
+  }
+  let parsed: { streams?: Array<Record<string, unknown>> };
+  try {
+    parsed = JSON.parse(probeResult.stdout) as typeof parsed;
+  } catch {
+    throw new MediaError("AUDIO_MIX_INVALID", "ffprobe returned invalid JSON for the audio mix");
+  }
+  const stream = parsed.streams?.[0];
+  if (!stream) {
+    throw new MediaError("AUDIO_MIX_INVALID", "The mixed WAV contains no audio stream");
+  }
+  const codec = String(stream.codec_name ?? "");
+  const sampleRate = Number(stream.sample_rate ?? 0);
+  const channels = Number(stream.channels ?? 0);
+  const durationSec = Number(stream.duration ?? 0);
+  if (codec !== "pcm_s16le" || sampleRate !== 48_000 || channels !== 2) {
+    throw new MediaError(
+      "AUDIO_MIX_INVALID",
+      `The mixed audio is ${codec} ${sampleRate} Hz ${channels} channels; expected pcm_s16le 48000 Hz stereo`,
+    );
+  }
+  const info = await stat(options.output);
+  return {
+    file: options.output,
+    bytes: info.size,
+    sha256: await hashFile(options.output),
+    durationSec,
+    sampleRate,
+    channels,
+    codec,
+  };
+}
+
+/** Probes every stream in an export container without dropping audio or data streams. */
+export async function probeExport(options: {
+  ffprobePath: string;
+  file: string;
+}): Promise<ExportProbe> {
+  const args = [
+    "-v",
+    "error",
+    "-count_frames",
+    "-show_entries",
+    "stream=index,codec_type,codec_name,profile,pix_fmt,width,height,avg_frame_rate,r_frame_rate,nb_read_frames,duration,start_time,sample_rate,channels",
+    "-show_entries",
+    "format=duration,start_time",
+    "-of",
+    "json",
+    options.file,
+  ];
+  const result = await runProcess(options.ffprobePath, args, { timeoutMs: 120_000 });
+  if (result.code !== 0) {
+    throw new MediaError(
+      "PROBE_FAILED",
+      `ffprobe failed for ${path.basename(options.file)}: ${result.stderr.trim() || "no output"}`,
+    );
+  }
+  let parsed: {
+    streams?: Array<Record<string, unknown>>;
+    format?: Record<string, unknown>;
+  };
+  try {
+    parsed = JSON.parse(result.stdout) as typeof parsed;
+  } catch {
+    throw new MediaError("PROBE_FAILED", "ffprobe returned invalid JSON");
+  }
+  const numberOrNull = (value: unknown): number | null => {
+    if (value === undefined || value === null || value === "") {
+      return null;
+    }
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  };
+  const streams: ExportProbeStream[] = (parsed.streams ?? []).map((stream) => ({
+    index: Number(stream.index ?? 0),
+    codecType: String(stream.codec_type ?? ""),
+    codecName: String(stream.codec_name ?? ""),
+    profile: typeof stream.profile === "string" ? stream.profile : null,
+    pixFmt: typeof stream.pix_fmt === "string" ? stream.pix_fmt : null,
+    width: numberOrNull(stream.width),
+    height: numberOrNull(stream.height),
+    avgFrameRate: stream.avg_frame_rate ? parseFps(String(stream.avg_frame_rate)) : null,
+    rFrameRate: stream.r_frame_rate ? parseFps(String(stream.r_frame_rate)) : null,
+    nbReadFrames: numberOrNull(stream.nb_read_frames),
+    durationSec: numberOrNull(stream.duration),
+    startTime: numberOrNull(stream.start_time),
+    sampleRate: numberOrNull(stream.sample_rate),
+    channels: numberOrNull(stream.channels),
+  }));
+  return {
+    streams,
+    formatDurationSec: numberOrNull(parsed.format?.duration),
+    formatStartTime: numberOrNull(parsed.format?.start_time),
+  };
 }
 
 /**
@@ -649,54 +883,139 @@ export async function validateExport(options: {
   width: number;
   height: number;
   fps: number;
+  /** True when the job requested music or SFX; false requires a single video stream. */
+  expectAudio?: boolean;
 }): Promise<ExportValidation> {
-  const probe = await probeMedia(options.ffprobePath, options.file, true);
-  if (probe.codecName !== "h264") {
-    throw new MediaError("EXPORT_CODEC", `Export codec is ${probe.codecName}; expected h264`);
+  const probe = await probeExport({ ffprobePath: options.ffprobePath, file: options.file });
+  const videoStreams = probe.streams.filter((stream) => stream.codecType === "video");
+  const audioStreams = probe.streams.filter((stream) => stream.codecType === "audio");
+  const otherStreams = probe.streams.filter(
+    (stream) => stream.codecType !== "video" && stream.codecType !== "audio",
+  );
+  const expectAudio = options.expectAudio === true;
+  if (otherStreams.length > 0) {
+    throw new MediaError(
+      "EXPORT_STREAM_COUNT",
+      `Export has unexpected ${otherStreams.map((stream) => stream.codecType).join(", ")} stream(s)`,
+    );
   }
-  const profile = probe.profile ?? "";
+  if (expectAudio) {
+    if (probe.streams.length !== 2 || videoStreams.length !== 1 || audioStreams.length !== 1) {
+      throw new MediaError(
+        "EXPORT_STREAM_COUNT",
+        `Export has ${probe.streams.length} stream(s) (${probe.streams
+          .map((stream) => stream.codecType)
+          .join(", ")}); expected exactly 2: one video and one audio stream`,
+      );
+    }
+  } else if (probe.streams.length !== 1 || videoStreams.length !== 1) {
+    throw new MediaError(
+      "EXPORT_STREAM_COUNT",
+      `Export has ${probe.streams.length} stream(s) (${probe.streams
+        .map((stream) => stream.codecType)
+        .join(", ")}); expected exactly 1 video stream and no audio`,
+    );
+  }
+  const video = videoStreams[0]!;
+  if (video.codecName !== "h264") {
+    throw new MediaError("EXPORT_CODEC", `Export codec is ${video.codecName}; expected h264`);
+  }
+  const profile = video.profile ?? "";
   if (!/^(Baseline|Main|High)$/i.test(profile) || /10|4:2:2|4:4:4/i.test(profile)) {
     throw new MediaError(
       "EXPORT_PROFILE",
       `Export profile "${profile}" is not an MP4-compatible 8-bit H.264 profile`,
     );
   }
-  if (probe.pixFmt !== "yuv420p") {
-    throw new MediaError("EXPORT_PIXEL_FORMAT", `Export pixel format is ${probe.pixFmt}`);
+  if (video.pixFmt !== "yuv420p") {
+    throw new MediaError("EXPORT_PIXEL_FORMAT", `Export pixel format is ${video.pixFmt}`);
   }
-  if (probe.width !== options.width || probe.height !== options.height) {
+  if (video.width !== options.width || video.height !== options.height) {
     throw new MediaError(
       "EXPORT_GEOMETRY",
-      `Export is ${probe.width}x${probe.height}; expected ${options.width}x${options.height}`,
+      `Export is ${video.width}x${video.height}; expected ${options.width}x${options.height}`,
     );
   }
-  if (
-    Math.abs(probe.avgFrameRate - options.fps) > 0.01 ||
-    Math.abs(probe.rFrameRate - options.fps) > 0.01
-  ) {
+  const avgFrameRate = video.avgFrameRate ?? 0;
+  const rFrameRate = video.rFrameRate ?? 0;
+  if (Math.abs(avgFrameRate - options.fps) > 0.01 || Math.abs(rFrameRate - options.fps) > 0.01) {
     throw new MediaError(
       "EXPORT_FPS",
-      `Export frame rates are ${probe.avgFrameRate}/${probe.rFrameRate}; expected ${options.fps}`,
+      `Export frame rates are ${avgFrameRate}/${rFrameRate}; expected ${options.fps}`,
     );
   }
-  if (probe.nbReadFrames !== options.expectedFrames) {
+  if (video.nbReadFrames !== options.expectedFrames) {
     throw new MediaError(
       "EXPORT_FRAME_MISMATCH",
-      `Export has ${probe.nbReadFrames ?? 0} frames; expected ${options.expectedFrames}`,
+      `Export has ${video.nbReadFrames ?? 0} frames; expected ${options.expectedFrames}`,
     );
   }
   const expectedDuration = options.expectedFrames / options.fps;
-  const duration = probe.durationSec ?? 0;
-  if (Math.abs(duration - expectedDuration) > 2 / options.fps) {
+  const videoDuration = video.durationSec ?? probe.formatDurationSec ?? 0;
+  if (Math.abs(videoDuration - expectedDuration) > 1 / options.fps + 1e-6) {
     throw new MediaError(
       "EXPORT_DURATION",
-      `Export duration ${duration.toFixed(3)} s differs from ${expectedDuration.toFixed(3)} s by more than one frame`,
+      `Export video duration ${videoDuration.toFixed(3)} s differs from ${expectedDuration.toFixed(3)} s by more than one frame`,
     );
+  }
+
+  let audioValidation: ExportAudioValidation | null = null;
+  if (expectAudio) {
+    const audio = audioStreams[0]!;
+    if (audio.codecName !== "aac") {
+      throw new MediaError(
+        "EXPORT_AUDIO_CODEC",
+        `Export audio codec is ${audio.codecName}; expected AAC`,
+      );
+    }
+    const audioProfile = audio.profile ?? "";
+    if (!/^LC/i.test(audioProfile)) {
+      throw new MediaError(
+        "EXPORT_AUDIO_PROFILE",
+        `Export audio profile is "${audioProfile}"; expected AAC-LC`,
+      );
+    }
+    if (audio.sampleRate !== 48_000) {
+      throw new MediaError(
+        "EXPORT_AUDIO_RATE",
+        `Export audio sample rate is ${audio.sampleRate ?? 0} Hz; expected 48000 Hz`,
+      );
+    }
+    if (audio.channels !== 2) {
+      throw new MediaError(
+        "EXPORT_AUDIO_CHANNELS",
+        `Export audio has ${audio.channels ?? 0} channels; expected 2`,
+      );
+    }
+    const videoStart = video.startTime ?? probe.formatStartTime ?? 0;
+    const audioStart = audio.startTime ?? probe.formatStartTime ?? 0;
+    if (Math.abs(audioStart - videoStart) > 0.02) {
+      throw new MediaError(
+        "EXPORT_AUDIO_SYNC",
+        `Export audio starts at ${audioStart.toFixed(3)} s but video starts at ${videoStart.toFixed(3)} s; the difference exceeds 20 ms`,
+      );
+    }
+    const audioDuration = audio.durationSec ?? probe.formatDurationSec ?? 0;
+    if (Math.abs(audioDuration - expectedDuration) > 0.05) {
+      throw new MediaError(
+        "EXPORT_AUDIO_DURATION",
+        `Export audio duration ${audioDuration.toFixed(3)} s differs from ${expectedDuration.toFixed(3)} s by more than 50 ms`,
+      );
+    }
+    audioValidation = {
+      codec: audio.codecName,
+      profile: audioProfile,
+      sampleRate: audio.sampleRate ?? 0,
+      channels: audio.channels ?? 0,
+      startTime: audioStart,
+      durationSec: audioDuration,
+      streamCount: probe.streams.length,
+    };
   }
 
   const decode = await runProcess(
     options.ffmpegPath,
-    ["-v", "error", "-i", options.file, "-map", "0:v:0", "-f", "null", "-"],
+    ["-v", "error", "-i", options.file, "-f", "null", "-"],
     { timeoutMs: 300_000 },
   );
   if (decode.code !== 0 || decode.stderr.trim().length > 0) {
@@ -721,15 +1040,17 @@ export async function validateExport(options: {
   return {
     bytes: info.size,
     sha256: await hashFile(options.file),
-    durationSec: duration,
-    width: probe.width,
-    height: probe.height,
-    fps: Math.round(probe.rFrameRate),
-    codec: probe.codecName,
+    durationSec: videoDuration,
+    width: video.width ?? 0,
+    height: video.height ?? 0,
+    fps: Math.round(rFrameRate),
+    codec: video.codecName,
     profile,
-    pixFmt: probe.pixFmt ?? "",
+    pixFmt: video.pixFmt ?? "",
     moovOffset: boxes.moovOffset,
     mdatOffset: boxes.mdatOffset,
+    streamCount: probe.streams.length,
+    audio: audioValidation,
   };
 }
 

@@ -1,3 +1,4 @@
+import type { RenderJobOptions } from "@marble-studio/shared-types";
 import type { RenderClaimInput, RenderHeartbeatInput, RenderWorkerStatusInput } from "./types.js";
 
 export interface ClaimJob {
@@ -18,6 +19,8 @@ export interface ClaimJob {
   logsPath: string | null;
   pageToken: string;
   tokenExpiresAt: string | null;
+  /** Phase 8 overlay, audio and filename options (always defaults-normalized). */
+  options: RenderJobOptions;
 }
 
 export interface ClaimRun {

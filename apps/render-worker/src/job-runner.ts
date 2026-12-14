@@ -1,26 +1,46 @@
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import {
   RENDER_PRESETS,
   expectedRenderFrames,
+  normalizeRenderJobOptions,
+  renderJobHasAudio,
   type RenderExport,
+  type RenderJobOptions,
 } from "@marble-studio/shared-types";
+import {
+  AudioPlanError,
+  assetFileMap,
+  buildAudioTimeline,
+  buildMixGraph,
+  parseAudioManifest,
+  summarizeTimeline,
+  type AudioTimeline,
+  type MixGraph,
+  type MixSummary,
+} from "@marble-studio/audio-engine";
+import { parseEvents } from "@marble-studio/simulation-core";
 import type { ApiClient } from "./api-client.js";
 import { ApiError, type ClaimPayload } from "./api-client.js";
 import { JobLogger, type LogSink } from "./logger.js";
 import type { WorkerEnv } from "./config.js";
 import {
   MediaError,
+  audioBitrateForPreset,
   concatAnnexBToMp4,
   concatTsToMp4,
+  mixAudioToWav,
   probeFfmpegVersion,
   resolveFfprobe,
   selectEncoder,
   validateExport,
+  type AudioMixResult,
   type EncoderName,
   type EncoderSelection,
+  type ExportAudioValidation,
   type ExportValidation,
 } from "./media/ffmpeg.js";
+import { assertDiskFloor, assertPreflightDisk, readDiskSpace } from "./disk.js";
 import { TraceFileError, verifyTraceFiles } from "./trace/bundle.js";
 import { scanSegments, type CaptureCodec } from "./capture/sinks.js";
 import type { RenderCaptureServer } from "./capture/server.js";
@@ -33,6 +53,18 @@ import { launchRenderBrowser, type RenderBrowser } from "./browser/session.js";
 import { MemoryMonitor, type MemorySample } from "./monitor/memory.js";
 import type { SegmentRecord, VerifiedTrace } from "./types.js";
 
+export interface JobAudioManifest {
+  enabled: boolean;
+  sampleRate: number;
+  durationSec: number;
+  musicTracks: string[];
+  cueCount: number;
+  duckCount: number;
+  assets: string[];
+  bitrate: string;
+  mix: { bytes: number; sha256: string; durationSec: number } | null;
+}
+
 export interface JobManifest {
   jobId: string;
   runId: string;
@@ -43,6 +75,7 @@ export interface JobManifest {
   height: number;
   fps: number;
   expectedFrames: number;
+  options: RenderJobOptions;
   trace: {
     checksum: string;
     bytes: number;
@@ -54,12 +87,21 @@ export interface JobManifest {
     eventCount: number;
   };
   ffmpegVersion: string;
-  encoder: { name: string; verification: string };
+  encoder: {
+    name: string;
+    verification: string;
+    encodeFps: number | null;
+    testFrames: number | null;
+    testMs: number | null;
+    testedAt: string | null;
+  };
   hardware: string;
   startedAt: string;
   warnings: string[];
   segments: Array<Omit<SegmentRecord, "path"> & { file: string }>;
   memorySamples: MemorySample[];
+  capture: { frames: number; seconds: number; fps: number } | null;
+  audio: JobAudioManifest;
   export?: {
     relativePath: string;
     bytes: number;
@@ -70,7 +112,51 @@ export interface JobManifest {
     fps: number;
     profile: string;
     pixFmt: string;
+    streamCount: number;
+    audio: ExportAudioValidation | null;
   };
+}
+
+interface PreparedAudio {
+  timeline: AudioTimeline;
+  graph: MixGraph;
+  summary: MixSummary;
+  assets: string[];
+}
+
+/** Default outro card length when no audio outro bed is available. */
+const DEFAULT_OUTRO_DURATION_TICKS = 6 * 60;
+
+/**
+ * Mirrors the render overlay's outro window: reuse the audio outro bed start
+ * when one exists so the card and the outro music change together, otherwise
+ * apply the same formula with the catalog's default 6-second outro length.
+ */
+function outroStartTickForJob(
+  job: ClaimPayload,
+  trace: VerifiedTrace,
+  audioPlan: PreparedAudio | null,
+): number {
+  const bed = audioPlan?.timeline.music.find((entry) => entry.slot === "outro");
+  if (bed) {
+    return bed.startTick;
+  }
+  const result = (job.result ?? {}) as { countdownTicks?: unknown; raceStartTick?: unknown };
+  const asTick = (value: unknown, fallback: number): number => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : fallback;
+  };
+  const countdownTicks = asTick(result.countdownTicks, 0);
+  const raceStartTick = asTick(result.raceStartTick, countdownTicks);
+  const total = Math.max(1, Math.round(trace.durationTicks));
+  const raceStart = Math.max(0, Math.min(total, raceStartTick));
+  const raceSpan = Math.max(0, total - raceStart);
+  const outroLength = Math.min(
+    DEFAULT_OUTRO_DURATION_TICKS,
+    raceSpan,
+    Math.round(Math.max(2, Math.min(8, raceSpan / 60 / 4)) * 60),
+  );
+  return Math.max(raceStart, total - outroLength);
 }
 
 function slugify(value: string): string {
@@ -83,7 +169,11 @@ function slugify(value: string): string {
 }
 
 function errorCode(error: unknown): string {
-  if (error instanceof MediaError || error instanceof TraceFileError) {
+  if (
+    error instanceof MediaError ||
+    error instanceof TraceFileError ||
+    error instanceof AudioPlanError
+  ) {
     return error.code;
   }
   if (error instanceof ApiError) {
@@ -120,6 +210,10 @@ export class RenderJobRunner {
   private browser: RenderBrowser | null = null;
   private memoryTimer: NodeJS.Timeout | null = null;
   private memoryBusy = false;
+  private diskTimer: NodeJS.Timeout | null = null;
+  private diskBusy = false;
+  private diskStopRequested = false;
+  private captureStats: { frames: number; seconds: number; fps: number } | null = null;
   private readonly memorySamples: MemorySample[] = [];
   private readonly warnings: string[] = [];
   private jobLogger: JobLogger | null = null;
@@ -147,6 +241,8 @@ export class RenderJobRunner {
     this.heartbeatFailures = 0;
     this.session = null;
     this.browser = null;
+    this.diskStopRequested = false;
+    this.captureStats = null;
     this.memorySamples.length = 0;
     this.warnings.length = 0;
 
@@ -165,9 +261,21 @@ export class RenderJobRunner {
     logger.info(
       `Job ${job.job.id}: ${job.job.raceName} (${job.job.width}x${job.job.height}@${job.job.fps}, ${job.job.preset})`,
     );
+    const jobOptions = normalizeRenderJobOptions(job.job.options);
+    logger.info(
+      `Options: audio=${renderJobHasAudio(jobOptions) ? `music:${jobOptions.audio.music}/sfx:${jobOptions.audio.sfx}` : "muted"}, overlays=${
+        Object.entries(jobOptions.overlays)
+          .filter(([, enabled]) => enabled)
+          .map(([name]) => name)
+          .join("+") || "none"
+      }`,
+    );
 
     let trace: VerifiedTrace | null = null;
     let encoder: EncoderSelection | null = null;
+    let audioPlan: PreparedAudio | null = null;
+    let audioMix: AudioMixResult | null = null;
+    let exportFile: string | null = null;
     let exit: "COMPLETED" | "CANCELLED" | "FAILED" = "FAILED";
 
     this.startHeartbeat(job.job.id);
@@ -175,6 +283,16 @@ export class RenderJobRunner {
       await mkdir(segmentsDir, { recursive: true });
       this.setStage("VERIFY", 0);
       await this.report(job.job.id, "PREPARING", "VERIFY", 0);
+
+      await assertPreflightDisk(this.storageRoot(), {
+        minFreeGb: this.env.RENDER_MIN_FREE_GB,
+        preset: job.job.preset,
+        durationSec: job.job.expectedFrames / job.job.fps,
+        audioEnabled: renderJobHasAudio(jobOptions),
+      });
+      logger.info(
+        `Disk pre-flight passed (≥ ${this.env.RENDER_MIN_FREE_GB} GB free or 1.5× estimated peak)`,
+      );
 
       trace = await this.verifyTrace(job, logger);
       logger.info(
@@ -192,6 +310,7 @@ export class RenderJobRunner {
         );
       }
       await this.assertRangeAccess(job, trace, logger);
+      audioPlan = await this.prepareAudio(job, jobOptions, trace, logger);
       this.throwIfStopped();
 
       this.setStage("ENCODER", 0);
@@ -206,6 +325,9 @@ export class RenderJobRunner {
         fps: job.job.fps,
         log: (line) => logger.info(line),
       });
+      logger.info(
+        `Encoder ${encoder.name}: measured encode speed ${encoder.encodeFps} fps (${encoder.testFrames} test frames in ${encoder.testMs} ms)`,
+      );
       this.throwIfStopped();
 
       const segmentSeconds = this.env.RENDER_SEGMENT_SECONDS;
@@ -235,6 +357,8 @@ export class RenderJobRunner {
           jobDir,
           segmentsDir,
           logger,
+          jobOptions,
+          audioPlan,
         );
         muxRecords = capture.records;
         codec = capture.codec;
@@ -260,19 +384,46 @@ export class RenderJobRunner {
       }
 
       this.throwIfStopped();
+      await assertDiskFloor(this.storageRoot(), this.env.RENDER_DISK_FLOOR_GB);
       this.setStage("MUX", 0);
       await this.report(job.job.id, "MUXING", "MUX", 0);
 
+      if (audioPlan) {
+        logger.info(
+          `Mixing audio timeline to ${path.basename(path.join(jobDir, "audio.wav"))} (${audioPlan.summary.cueCount} cue(s), ${audioPlan.summary.musicTracks.length} bed(s))`,
+        );
+        const mixStartedAt = Date.now();
+        audioMix = await mixAudioToWav({
+          ffmpegPath: this.ffmpegPath,
+          ffprobePath: this.ffprobePath,
+          graph: audioPlan.graph,
+          output: path.join(jobDir, "audio.wav"),
+          timeoutMs: Math.max(180_000, Math.round(audioPlan.timeline.durationSec * 2000) + 60_000),
+        });
+        logger.info(
+          `Audio mix written: ${audioMix.bytes} bytes, ${audioMix.durationSec.toFixed(3)} s, ${audioMix.sampleRate} Hz ${audioMix.channels} ch ${audioMix.codec}, sha256 ${audioMix.sha256.slice(0, 12)}… in ${Date.now() - mixStartedAt} ms`,
+        );
+        this.throwIfStopped();
+        await assertDiskFloor(this.storageRoot(), this.env.RENDER_DISK_FLOOR_GB);
+      } else {
+        logger.info("No audio mix requested; muxing a single video stream");
+      }
+
+      const muxAudio = audioMix
+        ? { file: audioMix.file, bitrate: audioBitrateForPreset(job.job.preset) }
+        : null;
       const exportDir = path.join(this.storageRoot(), "exports", slugify(job.job.raceName));
       await mkdir(exportDir, { recursive: true });
       const absoluteOutput = path.join(exportDir, `${job.job.id}.mp4`);
       const relativeOutput = `exports/${slugify(job.job.raceName)}/${job.job.id}.mp4`;
+      exportFile = absoluteOutput;
       if (codec === "jpeg") {
         await concatTsToMp4({
           ffmpegPath: this.ffmpegPath,
           segments: muxRecords.map((record) => record.path),
           listFile: path.join(jobDir, "segments.txt"),
           output: absoluteOutput,
+          audio: muxAudio,
           log: (line) => logger.info(line),
         });
       } else {
@@ -282,6 +433,7 @@ export class RenderJobRunner {
           combinedFile: path.join(jobDir, "combined.h264"),
           output: absoluteOutput,
           fps: job.job.fps,
+          audio: muxAudio,
           log: (line) => logger.info(line),
         });
       }
@@ -297,9 +449,10 @@ export class RenderJobRunner {
         width: job.job.width,
         height: job.job.height,
         fps: job.job.fps,
+        expectAudio: Boolean(audioMix),
       });
       logger.info(
-        `Export validated: ${validation.width}x${validation.height} ${validation.fps} fps, ${validation.durationSec.toFixed(3)} s, ${validation.bytes} bytes, ${validation.profile}/${validation.pixFmt}`,
+        `Export validated: ${validation.width}x${validation.height} ${validation.fps} fps, ${validation.durationSec.toFixed(3)} s, ${validation.bytes} bytes, ${validation.profile}/${validation.pixFmt}, ${validation.streamCount} stream(s)${validation.audio ? `, audio ${validation.audio.codec}-${validation.audio.profile} ${validation.audio.sampleRate} Hz ${validation.audio.channels} ch start ${validation.audio.startTime.toFixed(3)} s duration ${validation.audio.durationSec.toFixed(3)} s` : ", no audio stream"}`,
       );
       this.throwIfStopped();
 
@@ -311,6 +464,9 @@ export class RenderJobRunner {
         muxRecords,
         validation,
         relativeOutput,
+        jobOptions,
+        audioPlan,
+        audioMix,
       );
       await this.writeManifest(jobDir, manifest);
 
@@ -353,6 +509,7 @@ export class RenderJobRunner {
     } finally {
       this.stopHeartbeat();
       this.stopMemoryMonitor();
+      this.stopDiskMonitor();
       const leftoverBrowser = this.browser as RenderBrowser | null;
       await leftoverBrowser?.close().catch(() => undefined);
       this.browser = null;
@@ -360,6 +517,9 @@ export class RenderJobRunner {
       if (exit === "COMPLETED") {
         await this.cleanupTemporary(jobDir, true, logger);
       } else {
+        if (exportFile) {
+          await rm(exportFile, { force: true }).catch(() => undefined);
+        }
         await this.cleanupTemporary(jobDir, false, logger);
       }
       logger.info(`Job ${job.job.id} finished with ${exit}`);
@@ -445,6 +605,136 @@ export class RenderJobRunner {
     logger.info(`Trace HTTP Range verified: ${contentRange}`);
   }
 
+  private async resolveAudioRoot(): Promise<string> {
+    const candidates = this.env.AUDIO_ASSETS_DIR
+      ? [path.resolve(this.env.AUDIO_ASSETS_DIR)]
+      : [
+          path.resolve(process.cwd(), "assets", "audio"),
+          path.resolve(process.cwd(), "..", "..", "assets", "audio"),
+        ];
+    for (const candidate of candidates) {
+      try {
+        await access(path.join(candidate, "manifest.json"));
+        return candidate;
+      } catch {
+        // Try the next documented location.
+      }
+    }
+    throw new MediaError(
+      "AUDIO_CATALOG_MISSING",
+      `Audio catalog manifest.json was not found (looked in ${candidates.join(", ")}); set AUDIO_ASSETS_DIR`,
+    );
+  }
+
+  private resolveAudioAsset(root: string, relative: string): string {
+    const target = path.resolve(root, ...relative.split("/"));
+    if (target !== root && !target.startsWith(root + path.sep)) {
+      throw new MediaError(
+        "AUDIO_MANIFEST_INVALID",
+        `Audio asset path "${relative}" escapes the audio assets root`,
+      );
+    }
+    return target;
+  }
+
+  /**
+   * Resolves and validates the audio timeline before capture starts so a
+   * catalog or asset problem fails fast. The FFmpeg mix itself runs at MUXING.
+   */
+  private async prepareAudio(
+    job: ClaimPayload,
+    jobOptions: RenderJobOptions,
+    trace: VerifiedTrace,
+    logger: JobLogger,
+  ): Promise<PreparedAudio | null> {
+    if (!renderJobHasAudio(jobOptions)) {
+      logger.info("Music and SFX are muted; the export will have no audio stream");
+      return null;
+    }
+    const root = await this.resolveAudioRoot();
+    let rawManifest: unknown;
+    try {
+      rawManifest = JSON.parse(await readFile(path.join(root, "manifest.json"), "utf8"));
+    } catch (error) {
+      throw new MediaError(
+        "AUDIO_MANIFEST_INVALID",
+        `Audio manifest could not be read: ${errorMessage(error)}`,
+      );
+    }
+    const manifest = parseAudioManifest(rawManifest);
+    const eventsPath = this.resolveStorage(job.run.eventsPath);
+    let events: Array<{
+      tick: number;
+      type: string;
+      participantId?: string;
+      seedIndex?: number;
+      round?: number;
+      data?: Record<string, unknown>;
+    }>;
+    try {
+      const parsed = parseEvents(await readFile(eventsPath), {
+        expectedEventCount: trace.eventCount,
+        expectedRunId: job.run.traceRunId,
+      });
+      events = parsed.events;
+    } catch (error) {
+      throw new TraceFileError(
+        "TRACE_STRUCTURE_INVALID",
+        `The event sidecar could not be read for audio cues: ${errorMessage(error)}`,
+      );
+    }
+    const result = (job.result ?? {}) as {
+      countdownTicks?: unknown;
+      raceStartTick?: unknown;
+      durationTicks?: unknown;
+    };
+    const asTick = (value: unknown, fallback: number): number => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : fallback;
+    };
+    const countdownTicks = asTick(result.countdownTicks, 0);
+    const raceStartTick = asTick(result.raceStartTick, countdownTicks);
+    // Video length is derived from the trace (expectedFrames/fps), so the mix
+    // uses the trace duration to stay sample-exact with the export.
+    const timeline = buildAudioTimeline({
+      result: {
+        durationTicks: trace.durationTicks,
+        raceStartTick,
+        countdownTicks,
+      },
+      events,
+      options: jobOptions.audio,
+      manifest,
+    });
+    if (!timeline.hasAudio) {
+      logger.info("The resolved audio plan is silent");
+      return null;
+    }
+    const files = assetFileMap(timeline, manifest.assets, (asset) =>
+      this.resolveAudioAsset(root, asset.file),
+    );
+    for (const [assetId, file] of files) {
+      const info = await stat(file).catch(() => null);
+      if (!info?.isFile() || info.size === 0) {
+        throw new MediaError(
+          "AUDIO_FILE_MISSING",
+          `Audio asset "${assetId}" is missing or empty at ${file}`,
+        );
+      }
+    }
+    const graph = buildMixGraph(timeline, files);
+    const summary = summarizeTimeline(timeline);
+    logger.info(
+      `Audio timeline: ${summary.durationSec.toFixed(3)} s @ ${summary.sampleRate} Hz, music [${summary.musicTracks.join(", ") || "none"}], ${summary.cueCount} cue(s), ${summary.duckCount} duck window(s), assets [${[...files.keys()].sort().join(", ")}]`,
+    );
+    return {
+      timeline,
+      graph,
+      summary,
+      assets: [...files.keys()].sort(),
+    };
+  }
+
   private async capture(
     job: ClaimPayload,
     trace: VerifiedTrace,
@@ -455,6 +745,8 @@ export class RenderJobRunner {
     jobDir: string,
     segmentsDir: string,
     logger: JobLogger,
+    jobOptions: RenderJobOptions,
+    audioPlan: PreparedAudio | null,
   ): Promise<{ records: SegmentRecord[]; codec: CaptureCodec }> {
     const descriptor: CaptureJobDescriptor = {
       jobId: job.job.id,
@@ -486,6 +778,8 @@ export class RenderJobRunner {
       participants: job.participants,
       camera: job.camera,
       result: job.result,
+      overlays: jobOptions.overlays,
+      outroStartTick: outroStartTickForJob(job, trace, audioPlan),
     };
 
     const attemptBudgetMs = Math.max(
@@ -517,6 +811,9 @@ export class RenderJobRunner {
             `Segment ${record.index} accepted (${record.frameCount} frames, ${record.bytes} bytes)`,
           );
         },
+        beforeSegment: async () => {
+          await assertDiskFloor(this.storageRoot(), this.env.RENDER_DISK_FLOOR_GB);
+        },
       });
       this.session = session;
 
@@ -537,6 +834,7 @@ export class RenderJobRunner {
         },
       });
       this.startMemoryMonitor(job.job.id, logger);
+      this.startDiskMonitor(job.job.id, logger);
       logger.info(
         `Chromium ready (pid ${this.browser.pid ?? "?"}); resumed at frame ${scan.nextFrame}`,
       );
@@ -553,7 +851,20 @@ export class RenderJobRunner {
         this.setStage("CAPTURE", 0);
         await this.report(job.job.id, "RENDERING", "CAPTURE", 0);
         logger.info("Capture started");
+        const sessionStartFrame = descriptor.startFrame;
+        const captureStartedAt = Date.now();
         await session.waitForDone(attemptBudgetMs);
+        const captureSeconds = Math.max(0.001, (Date.now() - captureStartedAt) / 1000);
+        const capturedFrames = job.job.expectedFrames - sessionStartFrame;
+        const captureFps = Math.round((capturedFrames / captureSeconds) * 10) / 10;
+        this.captureStats = {
+          frames: capturedFrames,
+          seconds: Math.round(captureSeconds * 1000) / 1000,
+          fps: captureFps,
+        };
+        logger.info(
+          `Capture speed: ${capturedFrames} frames in ${captureSeconds.toFixed(2)} s (${captureFps} output fps, ${((captureSeconds * 1000) / Math.max(1, capturedFrames)).toFixed(1)} ms/frame)`,
+        );
         const sink = session.currentSink;
         const records = sink?.records ?? scan.records;
         const codec = sink?.codec ?? scan.codec;
@@ -582,6 +893,7 @@ export class RenderJobRunner {
           await this.browser?.close().catch(() => undefined);
           this.browser = null;
           this.stopMemoryMonitor();
+          this.stopDiskMonitor();
           this.server.releaseSession();
           this.session = null;
           continue;
@@ -589,6 +901,7 @@ export class RenderJobRunner {
         throw error;
       } finally {
         this.stopMemoryMonitor();
+        this.stopDiskMonitor();
         await this.browser?.close().catch(() => undefined);
         this.browser = null;
         await this.session?.waitForClose(5000);
@@ -606,6 +919,16 @@ export class RenderJobRunner {
   private startMemoryMonitor(jobId: string, logger: JobLogger): void {
     this.stopMemoryMonitor();
     const monitor = new MemoryMonitor({
+      thresholds: {
+        nodeWarnMb: this.env.RENDER_MEMORY_WARN_MB,
+        nodeAbortMb: this.env.RENDER_MEMORY_ABORT_MB,
+        chromiumWarnMb: this.env.RENDER_CHROMIUM_WARN_MB,
+        chromiumAbortMb: this.env.RENDER_CHROMIUM_ABORT_MB,
+        ffmpegWarnMb: this.env.RENDER_FFMPEG_WARN_MB,
+        ffmpegAbortMb: this.env.RENDER_FFMPEG_ABORT_MB,
+        systemWarnMb: this.env.RENDER_SYSTEM_WARN_MB,
+        systemMinFreeMb: this.env.RENDER_SYSTEM_MIN_FREE_MB,
+      },
       getPids: () => ({
         chromium: this.browser?.pid ?? null,
         ffmpeg: this.session?.currentSink?.activeProcessPid() ?? null,
@@ -637,7 +960,7 @@ export class RenderJobRunner {
         .finally(() => {
           this.memoryBusy = false;
         });
-    }, 10_000);
+    }, this.env.RENDER_MEMORY_SAMPLE_SECONDS * 1000);
     this.memoryTimer.unref();
   }
 
@@ -645,6 +968,46 @@ export class RenderJobRunner {
     if (this.memoryTimer) {
       clearInterval(this.memoryTimer);
       this.memoryTimer = null;
+    }
+  }
+
+  /**
+   * Periodic disk check during capture (docs/08 §8.10). Crossing the hard
+   * floor requests a safe stop at the next segment boundary so the open
+   * segment is closed and kept.
+   */
+  private startDiskMonitor(jobId: string, logger: JobLogger): void {
+    this.stopDiskMonitor();
+    this.diskStopRequested = false;
+    this.diskTimer = setInterval(() => {
+      if (this.diskBusy || this.diskStopRequested) {
+        return;
+      }
+      this.diskBusy = true;
+      void readDiskSpace(this.storageRoot())
+        .then((space) => {
+          const floorBytes = this.env.RENDER_DISK_FLOOR_GB * 1_000_000_000;
+          if (space.freeBytes < floorBytes) {
+            this.diskStopRequested = true;
+            const message = `Free space ${(space.freeBytes / 1_000_000_000).toFixed(2)} GB is below the ${this.env.RENDER_DISK_FLOOR_GB} GB render floor; stopped at the next segment boundary. Free space on the storage volume and retry.`;
+            logger.error(`Disk guard for job ${jobId}: ${message}`);
+            this.session?.stopAtBoundary("DISK_LOW", message);
+          }
+        })
+        .catch((error: unknown) => {
+          logger.warn(`Disk check failed: ${errorMessage(error)}`);
+        })
+        .finally(() => {
+          this.diskBusy = false;
+        });
+    }, this.env.RENDER_DISK_CHECK_SECONDS * 1000);
+    this.diskTimer.unref();
+  }
+
+  private stopDiskMonitor(): void {
+    if (this.diskTimer) {
+      clearInterval(this.diskTimer);
+      this.diskTimer = null;
     }
   }
 
@@ -749,7 +1112,38 @@ export class RenderJobRunner {
     records: SegmentRecord[],
     validation: ExportValidation,
     relativeOutput: string,
+    jobOptions: RenderJobOptions,
+    audioPlan: PreparedAudio | null,
+    audioMix: AudioMixResult | null,
   ): JobManifest {
+    const audio: JobAudioManifest =
+      audioPlan && audioMix
+        ? {
+            enabled: true,
+            sampleRate: audioPlan.timeline.sampleRate,
+            durationSec: audioPlan.timeline.durationSec,
+            musicTracks: audioPlan.summary.musicTracks,
+            cueCount: audioPlan.summary.cueCount,
+            duckCount: audioPlan.summary.duckCount,
+            assets: audioPlan.assets,
+            bitrate: audioBitrateForPreset(job.job.preset),
+            mix: {
+              bytes: audioMix.bytes,
+              sha256: audioMix.sha256,
+              durationSec: audioMix.durationSec,
+            },
+          }
+        : {
+            enabled: false,
+            sampleRate: 48_000,
+            durationSec: trace.durationTicks / 60,
+            musicTracks: [],
+            cueCount: 0,
+            duckCount: 0,
+            assets: [],
+            bitrate: "none",
+            mix: null,
+          };
     return {
       jobId: job.job.id,
       runId: job.run.id,
@@ -760,6 +1154,7 @@ export class RenderJobRunner {
       height: job.job.height,
       fps: job.job.fps,
       expectedFrames: job.job.expectedFrames,
+      options: jobOptions,
       trace: {
         checksum: trace.combinedChecksum,
         bytes: trace.totalBytes,
@@ -772,8 +1167,22 @@ export class RenderJobRunner {
       },
       ffmpegVersion: this.ffmpegVersion,
       encoder: encoder
-        ? { name: encoder.name, verification: encoder.verification }
-        : { name: "ffmpeg", verification: "not recorded" },
+        ? {
+            name: encoder.name,
+            verification: encoder.verification,
+            encodeFps: encoder.encodeFps,
+            testFrames: encoder.testFrames,
+            testMs: encoder.testMs,
+            testedAt: encoder.testedAt,
+          }
+        : {
+            name: "ffmpeg",
+            verification: "not recorded",
+            encodeFps: null,
+            testFrames: null,
+            testMs: null,
+            testedAt: null,
+          },
       hardware: process.platform === "win32" ? "windows" : process.platform,
       startedAt,
       warnings: [...this.warnings],
@@ -788,6 +1197,8 @@ export class RenderJobRunner {
         file: path.basename(record.path),
       })),
       memorySamples: [...this.memorySamples],
+      capture: this.captureStats,
+      audio,
       export: {
         relativePath: relativeOutput,
         bytes: validation.bytes,
@@ -798,6 +1209,8 @@ export class RenderJobRunner {
         fps: validation.fps,
         profile: validation.profile,
         pixFmt: validation.pixFmt,
+        streamCount: validation.streamCount,
+        audio: validation.audio,
       },
     };
   }
@@ -818,24 +1231,33 @@ export class RenderJobRunner {
     await rm(path.join(jobDir, "chromium-profile"), { recursive: true, force: true }).catch(
       () => undefined,
     );
-    if (completed) {
-      // The manifest and job log are the retained record; captured segments are
-      // temporary once the export is validated.
-      await rm(path.join(jobDir, "segments"), { recursive: true, force: true }).catch(
-        () => undefined,
-      );
-      await rm(path.join(jobDir, "segments.txt"), { force: true }).catch(() => undefined);
-      await rm(path.join(jobDir, "combined.h264"), { force: true }).catch(() => undefined);
-      logger.info("Temporary capture files removed");
-      return;
-    }
     await rm(path.join(jobDir, "segments"), { recursive: true, force: true }).catch(
       () => undefined,
     );
     await rm(path.join(jobDir, "segments.txt"), { force: true }).catch(() => undefined);
     await rm(path.join(jobDir, "combined.h264"), { force: true }).catch(() => undefined);
+    await rm(path.join(jobDir, "audio.wav"), { force: true }).catch(() => undefined);
     for (const name of ["h264_qsv", "h264_mf", "libx264"]) {
       await rm(path.join(jobDir, `probe-${name}.mp4`), { force: true }).catch(() => undefined);
+    }
+    const leftovers = (await readdir(jobDir).catch(() => [] as string[])).filter(
+      (name) =>
+        name === "chromium-profile" ||
+        name === "segments" ||
+        name === "segments.txt" ||
+        name === "combined.h264" ||
+        name === "audio.wav" ||
+        /^probe-(h264_qsv|h264_mf|libx264)\.mp4$/.test(name),
+    );
+    if (leftovers.length > 0) {
+      logger.warn(`Temporary files remain after cleanup: ${leftovers.join(", ")}`);
+      this.warnings.push(`cleanup_leftovers:${leftovers.join(",")}`);
+    } else {
+      logger.info(
+        completed
+          ? "Temporary capture, audio and probe files verified removed"
+          : "Temporary capture, audio and probe files verified removed after failure",
+      );
     }
   }
 

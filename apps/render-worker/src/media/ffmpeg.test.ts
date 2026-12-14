@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { annexBParameterSetHash } from "./ffmpeg.js";
+import { annexBParameterSetHash, audioBitrateForPreset } from "./ffmpeg.js";
 
 // Minimal Annex-B access units: parameter sets followed by an IDR slice. The
 // slice bytes deliberately differ per call to prove the hash covers only
@@ -62,5 +62,14 @@ describe("annexBParameterSetHash", () => {
     ]);
 
     expect(annexBParameterSetHash(trailing)).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe("audioBitrateForPreset", () => {
+  it("uses 128 kb/s for drafts and 192 kb/s for final-quality presets", () => {
+    expect(audioBitrateForPreset("DRAFT")).toBe("128k");
+    expect(audioBitrateForPreset("STANDARD")).toBe("192k");
+    expect(audioBitrateForPreset("FINAL")).toBe("192k");
+    expect(audioBitrateForPreset("SHORTS")).toBe("192k");
   });
 });

@@ -16,7 +16,8 @@
     "@playwright/test": "1.66.0",
     "ffprobe-static": "3.1.0",
     "ws": "8.18.3",
-    "zod": "4.6.7"
+    "zod": "4.6.7",
+    "@marble-studio/audio-engine": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

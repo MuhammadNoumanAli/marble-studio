@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
+import type { RenderOverlayOptions } from "@marble-studio/shared-types";
 import type { EncoderSelection } from "../media/ffmpeg.js";
 import { MediaError } from "../media/ffmpeg.js";
 import type { SegmentRecord } from "../types.js";
@@ -47,6 +48,10 @@ export interface CaptureJobDescriptor {
   participants: unknown;
   camera: unknown;
   result: unknown;
+  /** Phase 8 overlay switches; defaults on when omitted. */
+  overlays?: RenderOverlayOptions;
+  /** Tick where the outro card starts, aligned with the audio outro bed. */
+  outroStartTick?: number;
 }
 
 export interface CaptureSessionOptions {
@@ -61,6 +66,7 @@ export interface CaptureSessionOptions {
   log: (line: string) => void;
   onProgress: (frames: number) => void;
   onSegment: (record: SegmentRecord) => void;
+  beforeSegment?: () => Promise<void>;
 }
 
 export interface CaptureResult {
@@ -224,6 +230,18 @@ export class CaptureSession {
     })();
   }
 
+  /**
+   * Requests a safe stop at the next segment boundary (disk pressure). The
+   * open segment is closed and kept; no new segment is started.
+   */
+  stopAtBoundary(code: string, message: string): void {
+    if (this.cancelled || this.completed) {
+      return;
+    }
+    this.options.log(`Capture stopping at next segment boundary [${code}]: ${message}`);
+    this.sink?.stopAtBoundary(new MediaError(code, message));
+  }
+
   async shutdown(): Promise<void> {
     this.completed = true;
     try {
@@ -316,6 +334,7 @@ export class CaptureSession {
       encoder: this.options.encoder,
       log: this.options.log,
       onSegment: this.options.onSegment,
+      ...(this.options.beforeSegment ? { beforeSegment: this.options.beforeSegment } : {}),
     };
     try {
       this.sink = createSinkFromScan(sinkOptions, this.options.scan, codec);

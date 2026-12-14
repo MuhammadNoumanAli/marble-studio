@@ -42,6 +42,8 @@ export interface SinkOptions {
   encoder: EncoderSelection | null;
   log: (line: string) => void;
   onSegment: (record: SegmentRecord) => void;
+  /** Phase-based disk guard run before every new segment file (docs/08 §8.10). */
+  beforeSegment?: () => Promise<void>;
 }
 
 export interface FrameSink {
@@ -53,6 +55,11 @@ export interface FrameSink {
   abort(): Promise<void>;
   /** PID of the FFmpeg process writing the open segment, when there is one. */
   activeProcessPid(): number | null;
+  /**
+   * Requests a safe stop at the next segment boundary: the open segment is
+   * closed and kept, no new segment starts, and the pending error is thrown.
+   */
+  stopAtBoundary(error: Error): void;
 }
 
 function segmentName(index: number, codec: CaptureCodec): string {
@@ -212,6 +219,7 @@ class JpegFrameSink implements FrameSink {
   private segmentIndex = -1;
   private segmentFrames = 0;
   private segmentTarget = "";
+  private stopError: Error | null = null;
 
   constructor(
     private readonly options: SinkOptions,
@@ -223,6 +231,10 @@ class JpegFrameSink implements FrameSink {
     }
     this.records = [...existing];
     this.nextFrame = nextFrame;
+  }
+
+  stopAtBoundary(error: Error): void {
+    this.stopError ??= error;
   }
 
   async write(frameIndex: number, payload: Buffer): Promise<void> {
@@ -237,6 +249,10 @@ class JpegFrameSink implements FrameSink {
     }
     const index = Math.floor(frameIndex / this.options.segmentFrames);
     if (!this.encoder) {
+      if (this.stopError) {
+        throw this.stopError;
+      }
+      await this.options.beforeSegment?.();
       this.startSegment(index);
     }
     await this.encoder!.writeFrame(payload);
@@ -249,6 +265,9 @@ class JpegFrameSink implements FrameSink {
     });
     if (this.segmentFrames === expected) {
       await this.finishSegment();
+      if (this.stopError) {
+        throw this.stopError;
+      }
     }
   }
 
@@ -348,6 +367,7 @@ class H264FrameSink implements FrameSink {
   private segmentHash = createHash("sha256");
   private segmentBytes = 0;
   private codecConfigHash: string | null = null;
+  private stopError: Error | null = null;
 
   constructor(
     private readonly options: SinkOptions,
@@ -359,6 +379,10 @@ class H264FrameSink implements FrameSink {
     if (existing.length > 0) {
       this.codecConfigHash = existing[0]!.codecConfigHash;
     }
+  }
+
+  stopAtBoundary(error: Error): void {
+    this.stopError ??= error;
   }
 
   async write(frameIndex: number, payload: Buffer): Promise<void> {
@@ -373,6 +397,10 @@ class H264FrameSink implements FrameSink {
     }
     const index = Math.floor(frameIndex / this.options.segmentFrames);
     if (!this.stream) {
+      if (this.stopError) {
+        throw this.stopError;
+      }
+      await this.options.beforeSegment?.();
       await this.startSegment(index, payload);
     }
     await new Promise<void>((resolve, reject) => {
@@ -408,6 +436,9 @@ class H264FrameSink implements FrameSink {
     });
     if (this.segmentFrames === expected) {
       await this.finishSegment();
+      if (this.stopError) {
+        throw this.stopError;
+      }
     }
   }
 
