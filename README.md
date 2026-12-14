@@ -15,7 +15,11 @@ transitions, 16:9 and 9:16 framing, a persisted per-race camera sequence and a l
 over the stored trace. Phase 7 adds the offline render pipeline: a single-job API queue with
 retry and stale recovery, a Playwright render worker that captures 720p30 H.264 through
 WebCodecs over a binary WebSocket, resumable ten-second segments, FFmpeg remux and validated
-MP4 downloads, and a production page for queueing and monitoring renders.
+MP4 downloads, and a production page for queueing and monitoring renders. Phase 8 adds the
+audio engine (event-driven cue timeline, licensed music beds, fades, ducking and loudness
+normalization), WebAudio preview, intro/countdown/title/labels/leaderboard/winner/outro overlays
+for 16:9 and 9:16, FFmpeg audio muxing with `-movflags +faststart` and full MP4 validation,
+export records with checksums/downloads and a storage panel.
 
 The architecture package lives in [`docs/`](docs/). Scope comes from
 [`docs/07-roadmap.md`](docs/07-roadmap.md); measured results live in
@@ -110,6 +114,83 @@ scripts             probes, benchmarks, segmentation PoC, disk check, country/fl
 tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder, race-day, cameras and WebGL tests
 storage             Runtime data (database, traces, renders, exports); git-ignored
 ```
+
+## Phase 8 status
+
+**Implemented**
+
+- `@marble-studio/audio-engine` builds the cue timeline from race events and run timing:
+  countdown/start/elimination/finish/winner cues, intro/race/outro music beds with fades,
+  ducking under announcements, a click fixture for measurement, the manifest licensing gate and
+  one FFmpeg `filter_complex` graph per export. `scripts/gen-audio.ts` synthesises CC0 procedural
+  48 kHz stereo WAV assets under `assets/audio/` with `manifest.json` and `LICENSES.txt`; assets
+  without a license record cannot be selected or exported. `pnpm verify:audio` runs the G8.3
+  click-cue fixture.
+- Shared schemas add per-job options (overlays, audio buses, track overrides, volumes, ducking,
+  filename) with strict validation. The API persists them, exposes `GET /api/audio/assets` and
+  asset files, rejects unknown/unlicensed/wrong-slot audio at enqueue, records `VideoExport`
+  rows with bytes/checksum/duration, and serves `GET /api/exports` and
+  `/api/render-jobs/:id/download` with the stored checksum as `ETag`.
+- The render worker mixes the audio timeline once to a 48 kHz stereo WAV, muxes it with the
+  captured video using `-movflags +faststart` (audio path: exactly two streams, AAC-LC 128 kb/s
+  for Draft and 192 kb/s otherwise; muted path: exactly one video stream with `-an`), and
+  validates every MP4: streams, codec/profile, geometry, FPS, frame count, duration, audio
+  start/duration, top-level `moov` before `mdat`, a full decode and SHA-256. Encoder selection
+  probes `h264_qsv → h264_mf → libx264` with a 30-frame functional test and logs the chosen
+  encoder plus measured encode speed. Cancelled or failed jobs remove temp capture/audio/probe
+  files and any incomplete export.
+- `/render.html` composites the intro card and countdown, title, LIVE ORDER leaderboard, marble
+  labels, elimination announcements, camera captions, winner celebration and final-results/outro
+  overlays in both 16:9 and 9:16. The production page adds WebAudio preview from the same
+  timeline the worker exports (`buildAudioTimeline → buildPreviewSchedule`), music/SFX buses with
+  mute/solo, fade and duck automation, a cue table and a storage panel listing exports with
+  download and checksum.
+- Disk guard preflight requires `max(RENDER_MIN_FREE_GB, 1.5 × estimated peak including the
+audio WAV)`; the periodic `RENDER_DISK_FLOOR_GB` check stops capture at the next segment
+  boundary with `DISK_LOW`.
+
+**Verified**
+
+- Real 60-second FINAL landscape export (`1920×1080@60`, 3,600 frames, 60.002 s, 57,095,709
+  bytes, SHA-256 `407fc6db04b89a55bc8780b84c0b6a05e0e8d1ec722e086f436ee6fea5bbe101`): H.264
+  High/yuv420p, AAC-LC 48 kHz stereo start 0.000 s duration 60.000 s, exactly 2 streams,
+  top-level boxes `ftyp → moov → free → mdat` (moov before mdat), clean full decode, checksum
+  matches the stored export. Chosen encoder `h264_qsv` (30/30 test frames, 4.4 fps measured on
+  that run); capture 160.51 s (22.4 output fps). The machine was under concurrent host load
+  during some runs, so encode speeds are recorded as measured per job.
+- Real 60-second SHORTS vertical export (`1080×1920@60`, 3,600 frames, 60.002 s, 53,710,810
+  bytes, SHA-256 `0b59b2971ea6684a3e432173ab8342f1042a78f0543df9c3700302caee3631d2`): same
+  stream/audio/faststart validation and clean full decode; `h264_qsv` probe 12.8 fps, capture
+  168.00 s (21.4 output fps). Sampled frames confirm intro/countdown, title, LIVE, LIVE ORDER,
+  labels, camera caption, FINAL RESULTS (`US - WINNER`) and `THANKS FOR WATCHING` in both
+  orientations.
+- Real 8-second DRAFT audio export (1,483,464 bytes, SHA-256 `6860d0cc…`) and 60-second DRAFT
+  audio export (20,408,136 bytes, SHA-256 `c36ef54c…`) pass the same validation.
+- Real 8-second muted DRAFT export (`music=false, sfx=false`, 1,341,236 bytes, SHA-256
+  `001eff87…`) validates as exactly one video stream with no audio stream, `moov` before `mdat`,
+  clean full decode and matching checksum.
+- G8.3 click fixture: 12 cues, max offset 0.000 ms (limit 40 ms), duration delta +0.0107 s
+  (limit 0.05 s). Preview cue schedule matches the shared timeline exactly and matches the
+  worker's manifest for the 60-second Probe job (3 music beds, 6 cues, 2 duck windows); the
+  preview schedule's click times decode at 0 ms offset in the exported fixture.
+- Loudness measured on both 60-second exports: −14.6 LUFS integrated (target −14), LRA 5.0 LU,
+  true peak −0.8 dBFS after AAC encoding (codec overshoot above the −1.5 dBTP `loudnorm`
+  ceiling). Recorded as measured.
+- Cancellation with audio enabled: a FINAL job cancelled at 36% capture reached `CANCELLED` in
+  ~1.1 s, the render page closed 59 ms after the request, no export file, temp segments/audio/
+  probe files or Chromium/FFmpeg processes remained; only the persistent job logs stayed.
+- Disk guard with audio enabled: `pnpm check:disk` reports 19.69 GB free (≥ 8 GB); a DRAFT job
+  with `RENDER_MIN_FREE_GB=0` passed preflight with audio included, then a forced
+  `RENDER_DISK_FLOOR_GB=1000` tripped `DISK_LOW` at the first capture boundary, failing cleanly
+  with temp files removed and no export. Unit tests cover the audio-inclusive peak estimate.
+- `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm build`, `pnpm test` (31 files, 277
+  tests) and `pnpm test:e2e` pass.
+
+**Deferred to Phase 9+**
+
+- Thumbnail Studio, YouTube OAuth and upload. The Probe race ended on `TIME_LIMIT` with no
+  eliminations, so elimination announcements are covered by render overlay unit tests rather
+  than this export.
 
 ## Phase 7 status
 

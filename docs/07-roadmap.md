@@ -264,6 +264,8 @@ Exit criteria
 
 ## Phase 8 — FFmpeg, audio and final exports (~4–6 days)
 
+Status: **implemented** — pending acceptance review.
+
 Scope
 
 - Encoder probe QSV → MF → libx264, bitrate presets, `-movflags +faststart`.
