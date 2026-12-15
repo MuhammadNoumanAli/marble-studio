@@ -31,6 +31,7 @@ let tempDir: string;
 let storageRoot: string;
 let databaseFsPath: string;
 let server: ChildProcess;
+let apiEnv: NodeJS.ProcessEnv;
 let serverLog = "";
 let mockGoogle: MockGoogleServer;
 let dbClient: PrismaClient;
@@ -87,6 +88,39 @@ async function waitForHealth(timeoutMs: number): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error(`API did not become healthy within ${timeoutMs} ms.\n${serverLog}`);
+}
+
+async function startApiServer(): Promise<void> {
+  server = spawn(process.execPath, ["dist/main.js"], {
+    cwd: apiRoot,
+    env: apiEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  server.stdout?.on("data", (chunk: Buffer) => {
+    serverLog += chunk.toString();
+  });
+  server.stderr?.on("data", (chunk: Buffer) => {
+    serverLog += chunk.toString();
+  });
+  await waitForHealth(90_000);
+}
+
+async function stopApiServer(): Promise<void> {
+  if (!server || server.exitCode !== null) {
+    return;
+  }
+  server.kill();
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      server.kill("SIGKILL");
+      resolve();
+    }, 3_000);
+    server.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
 }
 
 function sleep(ms: number): Promise<void> {
@@ -378,7 +412,7 @@ beforeAll(async () => {
   await dbClient.$connect();
   mockGoogle = await startMockGoogle();
   const repoAudioRoot = path.resolve(apiRoot, "..", "..", "assets", "audio");
-  const env: NodeJS.ProcessEnv = {
+  apiEnv = {
     ...process.env,
     NODE_ENV: "test",
     API_HOST: "127.0.0.1",
@@ -403,37 +437,13 @@ beforeAll(async () => {
     YOUTUBE_RETRY_BASE_MS: "10",
     YOUTUBE_REQUEST_TIMEOUT_MS: "15000",
   };
-  run("pnpm exec prisma migrate deploy", env);
-  run("pnpm exec tsx prisma/seed.ts", env);
-  server = spawn(process.execPath, ["dist/main.js"], {
-    cwd: apiRoot,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  server.stdout?.on("data", (chunk: Buffer) => {
-    serverLog += chunk.toString();
-  });
-  server.stderr?.on("data", (chunk: Buffer) => {
-    serverLog += chunk.toString();
-  });
-  await waitForHealth(90_000);
+  run("pnpm exec prisma migrate deploy", apiEnv);
+  run("pnpm exec tsx prisma/seed.ts", apiEnv);
+  await startApiServer();
 });
 
 afterAll(async () => {
-  if (server && server.exitCode === null) {
-    server.kill();
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        server.kill("SIGKILL");
-        resolve();
-      }, 3_000);
-      server.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
-  }
+  await stopApiServer();
   if (mockGoogle) {
     await mockGoogle.close();
   }
@@ -1249,5 +1259,509 @@ describe("YouTube OAuth and uploads", () => {
     ).map((row) => row.id);
     expect(historyAfterRestore).toContain(draft.body.id);
     expect(historyAfterRestore).toContain(activeDraft.body.id);
+  });
+});
+
+describe("Phase 10 audit regressions", () => {
+  it("rejects replayed states, denied states and invalid authorization codes", async () => {
+    mockGoogle.reset();
+    const connect = await request(baseUrl).get("/api/youtube/connect").expect(200);
+    const authResponse = await fetch(String(connect.body.authorizationUrl), {
+      redirect: "manual",
+    });
+    expect(authResponse.status).toBe(302);
+    const callbackUrl = authResponse.headers.get("location");
+    if (!callbackUrl) {
+      throw new Error("Mock authorize endpoint did not redirect");
+    }
+    const success = await fetch(callbackUrl, { redirect: "manual" });
+    expect(new URL(success.headers.get("location") ?? "").searchParams.get("connected")).toBe("1");
+    const replay = await fetch(callbackUrl, { redirect: "manual" });
+    expect(new URL(replay.headers.get("location") ?? "").searchParams.get("error")).toBe(
+      "invalid_state",
+    );
+    expect(mockGoogle.state.tokenRequests).toHaveLength(1);
+
+    // A denied authorization also consumes its state.
+    const deniedConnect = await request(baseUrl).get("/api/youtube/connect").expect(200);
+    const deniedUrl = `${baseUrl}/api/youtube/oauth/callback?error=access_denied&state=${deniedConnect.body.state}`;
+    const denied = await fetch(deniedUrl, { redirect: "manual" });
+    expect(new URL(denied.headers.get("location") ?? "").searchParams.get("error")).toBe(
+      "access_denied",
+    );
+    const afterDenied = await fetch(
+      `${baseUrl}/api/youtube/oauth/callback?code=fake-code&state=${deniedConnect.body.state}`,
+      { redirect: "manual" },
+    );
+    expect(new URL(afterDenied.headers.get("location") ?? "").searchParams.get("error")).toBe(
+      "invalid_state",
+    );
+
+    // A failed code exchange is reported safely and the state stays single-use.
+    const badConnect = await request(baseUrl).get("/api/youtube/connect").expect(200);
+    mockGoogle.config.invalidGrant = true;
+    const badAuth = await fetch(String(badConnect.body.authorizationUrl), {
+      redirect: "manual",
+    });
+    const badExchange = await fetch(badAuth.headers.get("location") ?? "", {
+      redirect: "manual",
+    });
+    expect(new URL(badExchange.headers.get("location") ?? "").searchParams.get("error")).toBe(
+      "oauth_exchange_failed",
+    );
+    mockGoogle.config.invalidGrant = false;
+    const retriedState = await fetch(badAuth.headers.get("location") ?? "", {
+      redirect: "manual",
+    });
+    expect(new URL(retriedState.headers.get("location") ?? "").searchParams.get("error")).toBe(
+      "invalid_state",
+    );
+
+    // A bogus authorization code without a pending Google code fails safely.
+    const bogusConnect = await request(baseUrl).get("/api/youtube/connect").expect(200);
+    const bogus = await fetch(
+      `${baseUrl}/api/youtube/oauth/callback?code=bogus-code&state=${bogusConnect.body.state}`,
+      { redirect: "manual" },
+    );
+    expect(new URL(bogus.headers.get("location") ?? "").searchParams.get("error")).toBe(
+      "oauth_exchange_failed",
+    );
+    assertNoIssuedTokens(serverLog, "API logs");
+  });
+
+  it("refreshes expiring tokens proactively, stores rotated refresh tokens and uploads small files", async () => {
+    mockGoogle.reset();
+    mockGoogle.config.expiresInSec = 1;
+    const accountId = await connectAccount();
+    const accountBefore = await dbClient.youTubeAccount.findUniqueOrThrow({
+      where: { id: accountId },
+      select: { accessTokenEnc: true, refreshTokenEnc: true },
+    });
+    mockGoogle.config.expiresInSec = 3600;
+    mockGoogle.config.rotateRefreshToken = true;
+
+    const videoBytes = makeVideoBytes(1024);
+    const fixture = await createExportFixture(videoBytes, "YT Small");
+    const draft = await request(baseUrl)
+      .post("/api/uploads")
+      .send({
+        accountId,
+        videoExportId: fixture.exportId,
+        title: "Small single-chunk upload",
+      })
+      .expect(201);
+    await request(baseUrl).post(`/api/uploads/${draft.body.id}/approve`).send({}).expect(200);
+    const done = await waitForUpload(
+      draft.body.id,
+      (record) => record.status === "PUBLISHED" || record.status === "FAILED",
+      "PUBLISHED small file",
+    );
+    expect(done.status, done.errorMessage ?? "").toBe("PUBLISHED");
+    expect(mockGoogle.state.refreshRequests).toHaveLength(1);
+    expect(mockGoogle.state.resumableInits).toHaveLength(1);
+    expect(mockGoogle.state.uploadChunks).toEqual([
+      {
+        uploadId: mockGoogle.state.resumableInits[0]?.uploadId,
+        start: 0,
+        end: videoBytes.length - 1,
+        totalBytes: videoBytes.length,
+        bytes: videoBytes.length,
+      },
+    ]);
+    expect(mockGoogle.state.uploads).toHaveLength(1);
+    expect(mockGoogle.state.uploads[0]).toMatchObject({
+      totalBytes: videoBytes.length,
+      checksum: fixture.checksum,
+    });
+
+    const accountAfter = await dbClient.youTubeAccount.findUniqueOrThrow({
+      where: { id: accountId },
+      select: { accessTokenEnc: true, refreshTokenEnc: true },
+    });
+    expect(accountAfter.refreshTokenEnc).not.toBe(accountBefore.refreshTokenEnc);
+    expect(accountAfter.refreshTokenEnc.startsWith("v1:")).toBe(true);
+    expect(decryptToken(accountAfter.refreshTokenEnc, encryptionKey)).toBe(
+      mockGoogle.state.issuedRefreshTokens.at(-1),
+    );
+    expect(decryptToken(accountAfter.accessTokenEnc, encryptionKey)).toBe(
+      mockGoogle.state.issuedAccessTokens.at(-1),
+    );
+    mockGoogle.config.rotateRefreshToken = false;
+    assertNoIssuedTokens(serverLog, "API logs");
+  });
+
+  it("handles 308 without Range, rate limits, init retries, mid-file failures and expired sessions", async () => {
+    mockGoogle.reset();
+    const accountId = await connectAccount();
+    const videoBytes = makeVideoBytes(700_000);
+    const fixture = await createExportFixture(videoBytes, "YT Edge");
+    const expectedChunks = Math.ceil(videoBytes.length / CHUNK_BYTES);
+
+    const transportDraft = await request(baseUrl)
+      .post("/api/uploads")
+      .send({ accountId, videoExportId: fixture.exportId, title: "Transport edge cases" })
+      .expect(201);
+    mockGoogle.config.initFailureOnce = "rateLimit";
+    mockGoogle.config.returnNoRangeOnce = true;
+    mockGoogle.config.rateLimitOnce = true;
+    mockGoogle.config.failChunkOnce = "status500";
+    mockGoogle.config.failChunkOnceAt = 1;
+    await request(baseUrl)
+      .post(`/api/uploads/${transportDraft.body.id}/approve`)
+      .send({})
+      .expect(200);
+    const transportDone = await waitForUpload(
+      transportDraft.body.id,
+      (record) => record.status === "PUBLISHED" || record.status === "FAILED",
+      "PUBLISHED after transport faults",
+    );
+    expect(transportDone.status, transportDone.errorMessage ?? "").toBe("PUBLISHED");
+    expect(mockGoogle.state.resumableInits).toHaveLength(1);
+    expect(mockGoogle.state.uploads).toHaveLength(1);
+    expect(mockGoogle.state.uploads[0]?.checksum).toBe(fixture.checksum);
+    expect(mockGoogle.state.uploadChunks).toHaveLength(expectedChunks);
+    expect(mockGoogle.state.uploadChunks.map((chunk) => chunk.start)).toEqual([
+      0,
+      CHUNK_BYTES,
+      CHUNK_BYTES * 2,
+    ]);
+    expect(mockGoogle.state.statusQueries).toBeGreaterThanOrEqual(2);
+
+    // A dropped connection after the second chunk was stored resumes at the
+    // server-reported offset instead of restarting or skipping bytes.
+    const dropDraft = await request(baseUrl)
+      .post("/api/uploads")
+      .send({ accountId, videoExportId: fixture.exportId, title: "Mid-file drop" })
+      .expect(201);
+    mockGoogle.config.failChunkOnce = "dropAfterStore";
+    mockGoogle.config.failChunkOnceAt = 1;
+    await request(baseUrl).post(`/api/uploads/${dropDraft.body.id}/approve`).send({}).expect(200);
+    const dropDone = await waitForUpload(
+      dropDraft.body.id,
+      (record) => record.status === "PUBLISHED" || record.status === "FAILED",
+      "PUBLISHED after mid-file drop",
+    );
+    expect(dropDone.status, dropDone.errorMessage ?? "").toBe("PUBLISHED");
+    expect(mockGoogle.state.uploads).toHaveLength(2);
+    expect(mockGoogle.state.uploads[1]?.checksum).toBe(fixture.checksum);
+
+    // An expired upload session after partial progress fails cleanly; a fresh
+    // approval starts a new session and produces exactly one completed video.
+    const expiredDraft = await request(baseUrl)
+      .post("/api/uploads")
+      .send({ accountId, videoExportId: fixture.exportId, title: "Expired session" })
+      .expect(201);
+    mockGoogle.config.expireSessionAfterChunks = 1;
+    await request(baseUrl)
+      .post(`/api/uploads/${expiredDraft.body.id}/approve`)
+      .send({})
+      .expect(200);
+    const expiredFailed = await waitForUpload(
+      expiredDraft.body.id,
+      (record) => record.status === "FAILED",
+      "FAILED after expired session",
+    );
+    expect(expiredFailed.errorMessage).toMatch(/not found|session/i);
+    expect(expiredFailed.youtubeVideoId).toBeNull();
+    expect(mockGoogle.state.uploads).toHaveLength(2);
+    const initsAfterExpired = mockGoogle.state.resumableInits.length;
+    await request(baseUrl)
+      .post(`/api/uploads/${expiredDraft.body.id}/approve`)
+      .send({})
+      .expect(200);
+    const expiredRetried = await waitForUpload(
+      expiredDraft.body.id,
+      (record) => record.status === "PUBLISHED" || record.status === "FAILED",
+      "PUBLISHED after expired session retry",
+    );
+    expect(expiredRetried.status, expiredRetried.errorMessage ?? "").toBe("PUBLISHED");
+    expect(mockGoogle.state.resumableInits).toHaveLength(initsAfterExpired + 1);
+    expect(mockGoogle.state.uploads).toHaveLength(3);
+    expect(mockGoogle.state.uploads[2]?.checksum).toBe(fixture.checksum);
+    assertNoIssuedTokens(serverLog, "API logs");
+  });
+
+  it("rejects tampered thumbnail exports at approval and runtime, then recovers without re-uploading video", async () => {
+    mockGoogle.reset();
+    const accountId = await connectAccount();
+    const videoBytes = makeVideoBytes(300_000);
+    const fixture = await createExportFixture(videoBytes, "YT Thumb Integrity");
+    const thumbBytes = pngFixture(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, 11);
+    const thumb = await createExportedThumbnail(fixture.projectId, thumbBytes, "Integrity Thumb");
+    const thumbRow = await dbClient.thumbnail.findUniqueOrThrow({
+      where: { id: thumb.id },
+      select: { exportPath: true },
+    });
+    if (!thumbRow.exportPath) {
+      throw new Error("Exported thumbnail has no stored path");
+    }
+    const thumbPath = path.join(storageRoot, ...thumbRow.exportPath.split("/"));
+    const tamperedBytes = pngFixture(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, 12);
+
+    writeFileSync(thumbPath, tamperedBytes);
+    const staleDraft = await request(baseUrl)
+      .post("/api/uploads")
+      .send({
+        accountId,
+        videoExportId: fixture.exportId,
+        thumbnailId: thumb.id,
+        title: "Tampered thumbnail draft",
+      })
+      .expect(201);
+    const rejected = await request(baseUrl)
+      .post(`/api/uploads/${staleDraft.body.id}/approve`)
+      .send({})
+      .expect(400);
+    expect(rejected.body.message).toMatch(/checksum/i);
+    expect((await request(baseUrl).get(`/api/uploads/${staleDraft.body.id}`)).body.status).toBe(
+      "DRAFT",
+    );
+    expect(mockGoogle.state.resumableInits).toHaveLength(0);
+    expect(mockGoogle.state.uploads).toHaveLength(0);
+
+    writeFileSync(thumbPath, thumbBytes);
+    const runtimeDraft = await request(baseUrl)
+      .post("/api/uploads")
+      .send({
+        accountId,
+        videoExportId: fixture.exportId,
+        thumbnailId: thumb.id,
+        title: "Runtime tampered thumbnail",
+      })
+      .expect(201);
+    mockGoogle.config.uploadDelayMs = 150;
+    await request(baseUrl)
+      .post(`/api/uploads/${runtimeDraft.body.id}/approve`)
+      .send({})
+      .expect(200);
+    writeFileSync(thumbPath, tamperedBytes);
+    const failed = await waitForUpload(
+      runtimeDraft.body.id,
+      (record) => record.status === "FAILED",
+      "FAILED on runtime thumbnail checksum",
+    );
+    expect(failed.errorMessage).toMatch(/checksum/i);
+    expect(failed.youtubeVideoId).toBeTruthy();
+    expect(mockGoogle.state.thumbnails).toHaveLength(0);
+    expect(mockGoogle.state.uploads).toHaveLength(1);
+    const initsAfterFailure = mockGoogle.state.resumableInits.length;
+
+    writeFileSync(thumbPath, thumbBytes);
+    mockGoogle.config.uploadDelayMs = 0;
+    await request(baseUrl)
+      .post(`/api/uploads/${runtimeDraft.body.id}/approve`)
+      .send({})
+      .expect(200);
+    const recovered = await waitForUpload(
+      runtimeDraft.body.id,
+      (record) => record.status === "PUBLISHED" || record.status === "FAILED",
+      "PUBLISHED after restoring thumbnail",
+    );
+    expect(recovered.status, recovered.errorMessage ?? "").toBe("PUBLISHED");
+    expect(recovered.youtubeVideoId).toBe(failed.youtubeVideoId);
+    expect(mockGoogle.state.resumableInits).toHaveLength(initsAfterFailure);
+    expect(mockGoogle.state.uploads).toHaveLength(1);
+    expect(mockGoogle.state.thumbnails).toEqual([
+      {
+        videoId: failed.youtubeVideoId,
+        contentType: "image/png",
+        bytes: thumbBytes.length,
+        checksum: sha256(thumbBytes),
+      },
+    ]);
+    assertNoIssuedTokens(serverLog, "API logs");
+  });
+
+  it("serializes concurrent approvals and ignores stale runners after cancel and re-approval", async () => {
+    mockGoogle.reset();
+    const accountId = await connectAccount();
+    const videoBytes = makeVideoBytes(1200);
+    const fixture = await createExportFixture(videoBytes, "YT Concurrency");
+    const draft = await request(baseUrl)
+      .post("/api/uploads")
+      .send({ accountId, videoExportId: fixture.exportId, title: "Concurrent approval" })
+      .expect(201);
+    const [first, second] = await Promise.all([
+      request(baseUrl).post(`/api/uploads/${draft.body.id}/approve`).send({}),
+      request(baseUrl).post(`/api/uploads/${draft.body.id}/approve`).send({}),
+    ]);
+    expect([first.status, second.status].sort((a, b) => a - b)).toEqual([200, 409]);
+    const published = await waitForUpload(
+      draft.body.id,
+      (record) => record.status === "PUBLISHED" || record.status === "FAILED",
+      "PUBLISHED after concurrent approval",
+    );
+    expect(published.status, published.errorMessage ?? "").toBe("PUBLISHED");
+    expect(mockGoogle.state.resumableInits).toHaveLength(1);
+    expect(mockGoogle.state.uploads).toHaveLength(1);
+
+    const raceDraft = await request(baseUrl)
+      .post("/api/uploads")
+      .send({ accountId, videoExportId: fixture.exportId, title: "Race draft" })
+      .expect(201);
+    mockGoogle.config.uploadDelayMs = 500;
+    await request(baseUrl).post(`/api/uploads/${raceDraft.body.id}/approve`).send({}).expect(200);
+    await waitForUpload(
+      raceDraft.body.id,
+      (record) => record.status === "UPLOADING",
+      "UPLOADING before cancel",
+    );
+    const cancelled = await request(baseUrl)
+      .post(`/api/uploads/${raceDraft.body.id}/cancel`)
+      .send({})
+      .expect(200);
+    expect(cancelled.body.status).toBe("CANCELLED");
+    mockGoogle.config.uploadDelayMs = 0;
+    await request(baseUrl).post(`/api/uploads/${raceDraft.body.id}/approve`).send({}).expect(200);
+    await request(baseUrl)
+      .patch(`/api/uploads/${raceDraft.body.id}`)
+      .send({ title: "Hijacked" })
+      .expect(409);
+    const racePublished = await waitForUpload(
+      raceDraft.body.id,
+      (record) => record.status === "PUBLISHED" || record.status === "FAILED",
+      "PUBLISHED after immediate re-approval",
+    );
+    expect(racePublished.status, racePublished.errorMessage ?? "").toBe("PUBLISHED");
+    await sleep(700);
+    const stillPublished = await request(baseUrl)
+      .get(`/api/uploads/${raceDraft.body.id}`)
+      .expect(200);
+    expect(stillPublished.body).toMatchObject({
+      status: "PUBLISHED",
+      title: "Race draft",
+    });
+    expect(mockGoogle.state.uploads).toHaveLength(2);
+    expect(mockGoogle.state.uploads.every((entry) => entry.checksum === fixture.checksum)).toBe(
+      true,
+    );
+    assertNoIssuedTokens(serverLog, "API logs");
+  });
+
+  it("reconciles interrupted active uploads after an API restart and requires fresh approval", async () => {
+    mockGoogle.reset();
+    const accountId = await connectAccount();
+    const videoBytes = makeVideoBytes(300_000);
+    const fixture = await createExportFixture(videoBytes, "YT Restart");
+    const draft = await request(baseUrl)
+      .post("/api/uploads")
+      .send({ accountId, videoExportId: fixture.exportId, title: "Restart recovery" })
+      .expect(201);
+    mockGoogle.config.uploadDelayMs = 500;
+    await request(baseUrl).post(`/api/uploads/${draft.body.id}/approve`).send({}).expect(200);
+    await waitForUpload(
+      draft.body.id,
+      (record) => record.status === "UPLOADING",
+      "UPLOADING before restart",
+    );
+    await stopApiServer();
+    mockGoogle.config.uploadDelayMs = 0;
+    await startApiServer();
+
+    const recovered = await request(baseUrl).get(`/api/uploads/${draft.body.id}`).expect(200);
+    expect(recovered.body).toMatchObject({
+      status: "FAILED",
+      approvedAt: null,
+      youtubeVideoId: null,
+    });
+    expect(recovered.body.errorMessage).toMatch(/restarted/i);
+    expect(mockGoogle.state.uploads).toHaveLength(0);
+
+    await request(baseUrl).post(`/api/uploads/${draft.body.id}/approve`).send({}).expect(200);
+    const done = await waitForUpload(
+      draft.body.id,
+      (record) => record.status === "PUBLISHED" || record.status === "FAILED",
+      "PUBLISHED after restart recovery",
+    );
+    expect(done.status, done.errorMessage ?? "").toBe("PUBLISHED");
+    expect(done.youtubeVideoId).toBeTruthy();
+    expect(mockGoogle.state.uploads).toHaveLength(1);
+    expect(mockGoogle.state.uploads[0]?.checksum).toBe(fixture.checksum);
+    assertNoIssuedTokens(serverLog, "API logs");
+  });
+
+  it("supports multiple connected channels, channel switching on drafts and clears deleted thumbnails", async () => {
+    mockGoogle.reset();
+    const defaultChannel = mockGoogle.config.channel ? { ...mockGoogle.config.channel } : null;
+    try {
+      mockGoogle.config.channel = {
+        channelId: "UCauditMultiA",
+        channelTitle: "Audit Channel A",
+        avatarUrl: null,
+      };
+      const idA = await connectAccount();
+      mockGoogle.config.channel = {
+        channelId: "UCauditMultiB",
+        channelTitle: "Audit Channel B",
+        avatarUrl: "https://example.invalid/channel-b.png",
+      };
+      const idB = await connectAccount();
+      expect(idA).not.toBe(idB);
+      const accounts = await request(baseUrl).get("/api/youtube/accounts").expect(200);
+      const rows = accounts.body as YoutubeAccountRecord[];
+      expect(rows.map((row) => row.id)).toEqual(expect.arrayContaining([idA, idB]));
+      expect(rows.find((row) => row.id === idA)).toMatchObject({
+        channelTitle: "Audit Channel A",
+        status: "CONNECTED",
+      });
+      expect(rows.find((row) => row.id === idB)).toMatchObject({
+        channelTitle: "Audit Channel B",
+        status: "CONNECTED",
+      });
+      assertNoIssuedTokens(accounts.text, "multi-account response");
+
+      const videoBytes = makeVideoBytes(1200);
+      const fixture = await createExportFixture(videoBytes, "YT Multi");
+      const thumbBytes = pngFixture(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, 14);
+      const thumb = await createExportedThumbnail(fixture.projectId, thumbBytes, "Multi Thumb");
+      const draft = await request(baseUrl)
+        .post("/api/uploads")
+        .send({
+          accountId: idA,
+          videoExportId: fixture.exportId,
+          thumbnailId: thumb.id,
+          title: "Multi channel draft",
+        })
+        .expect(201);
+      expect(draft.body.accountId).toBe(idA);
+      const switched = await request(baseUrl)
+        .patch(`/api/uploads/${draft.body.id}`)
+        .send({ accountId: idB })
+        .expect(200);
+      expect(switched.body.accountId).toBe(idB);
+      expect(switched.body.account).toMatchObject({
+        id: idB,
+        channelTitle: "Audit Channel B",
+      });
+      await request(baseUrl)
+        .patch(`/api/uploads/${draft.body.id}`)
+        .send({ accountId: "missing-account" })
+        .expect(404);
+
+      // Deleting a thumbnail record sets upload.thumbnailId to null via the FK.
+      await dbClient.thumbnail.delete({ where: { id: thumb.id } });
+      const afterThumbDelete = await request(baseUrl)
+        .get(`/api/uploads/${draft.body.id}`)
+        .expect(200);
+      expect(afterThumbDelete.body).toMatchObject({
+        thumbnailId: null,
+        thumbnail: null,
+        accountId: idB,
+      });
+
+      await request(baseUrl).post(`/api/uploads/${draft.body.id}/approve`).send({}).expect(200);
+      const done = await waitForUpload(
+        draft.body.id,
+        (record) => record.status === "PUBLISHED" || record.status === "FAILED",
+        "PUBLISHED on switched channel",
+      );
+      expect(done.status, done.errorMessage ?? "").toBe("PUBLISHED");
+      expect(done.accountId).toBe(idB);
+      expect(mockGoogle.state.thumbnails).toHaveLength(0);
+      expect(mockGoogle.state.uploads).toHaveLength(1);
+      assertNoIssuedTokens(serverLog, "API logs");
+    } finally {
+      mockGoogle.config.channel = defaultChannel;
+    }
   });
 });

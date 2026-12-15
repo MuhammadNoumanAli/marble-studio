@@ -22,6 +22,18 @@ export interface MockGoogleConfig {
   invalidGrant: boolean;
   quotaExceeded: boolean;
   failChunkOnce: "status500" | "dropAfterStore" | "dropBeforeStore" | null;
+  /** Zero-based index of the stored chunk that failChunkOnce applies to; null = any. */
+  failChunkOnceAt: number | null;
+  /** Respond 308 without Range and without storing bytes for one chunk request. */
+  returnNoRangeOnce: boolean;
+  /** Respond 429 rateLimitExceeded once for a chunk PUT without storing bytes. */
+  rateLimitOnce: boolean;
+  /** Delete the upload session once it has stored this many chunks. */
+  expireSessionAfterChunks: number | null;
+  /** Fail the next resumable session init with a retryable error. */
+  initFailureOnce: "rateLimit" | "server" | null;
+  /** Return an invalid resumable session Location header once. */
+  invalidSessionLocationOnce: boolean;
   uploadDelayMs: number;
   thumbnailFailure: "quota" | "serverOnce" | "forbidden" | null;
   playlistFailure: "notFoundOnce" | "quota" | null;
@@ -111,6 +123,7 @@ interface UploadSession {
   contentType: string;
   data: Buffer;
   received: number;
+  storedChunks: number;
   completed: boolean;
   videoId: string | null;
 }
@@ -132,6 +145,12 @@ export function defaultMockGoogleConfig(): MockGoogleConfig {
     invalidGrant: false,
     quotaExceeded: false,
     failChunkOnce: null,
+    failChunkOnceAt: null,
+    returnNoRangeOnce: false,
+    rateLimitOnce: false,
+    expireSessionAfterChunks: null,
+    initFailureOnce: null,
+    invalidSessionLocationOnce: false,
     uploadDelayMs: 0,
     thumbnailFailure: null,
     playlistFailure: null,
@@ -257,6 +276,12 @@ export async function startMockGoogle(options?: {
     config.invalidGrant = false;
     config.quotaExceeded = false;
     config.failChunkOnce = null;
+    config.failChunkOnceAt = null;
+    config.returnNoRangeOnce = false;
+    config.rateLimitOnce = false;
+    config.expireSessionAfterChunks = null;
+    config.initFailureOnce = null;
+    config.invalidSessionLocationOnce = false;
     config.uploadDelayMs = 0;
     config.thumbnailFailure = null;
     config.playlistFailure = null;
@@ -555,6 +580,16 @@ export async function startMockGoogle(options?: {
         sendQuotaExceeded(res);
         return;
       }
+      if (config.initFailureOnce === "rateLimit") {
+        config.initFailureOnce = null;
+        sendJson(res, 429, googleErrorPayload(429, "Rate limit exceeded", "rateLimitExceeded"));
+        return;
+      }
+      if (config.initFailureOnce === "server") {
+        config.initFailureOnce = null;
+        sendJson(res, 503, googleErrorPayload(503, "Backend unavailable", "backendError"));
+        return;
+      }
       const bodyText = await readText(req);
       let metadata: Record<string, unknown> = {};
       try {
@@ -585,11 +620,16 @@ export async function startMockGoogle(options?: {
         contentType,
         data: Buffer.alloc(0),
         received: 0,
+        storedChunks: 0,
         completed: false,
         videoId: null,
       });
       state.resumableInits.push({ uploadId, metadata, totalBytes, contentType });
-      const location = `${baseUrl}/upload/youtube/v3/videos?uploadType=resumable&uploadId=${encodeURIComponent(uploadId)}`;
+      let location = `${baseUrl}/upload/youtube/v3/videos?uploadType=resumable&uploadId=${encodeURIComponent(uploadId)}`;
+      if (config.invalidSessionLocationOnce) {
+        config.invalidSessionLocationOnce = false;
+        location = "http://[invalid-session";
+      }
       sendEmpty(res, 200, { Location: location, "Content-Length": "0" });
       return;
     }
@@ -662,13 +702,30 @@ export async function startMockGoogle(options?: {
         sendEmpty(res, 308, { Range: `bytes=0-${session.received - 1}` });
         return;
       }
-      if (config.failChunkOnce === "dropBeforeStore") {
+      if (config.returnNoRangeOnce) {
+        // Simulate a 308 where zero bytes of the request were committed and
+        // Google omitted the Range header.
+        config.returnNoRangeOnce = false;
+        sendEmpty(res, 308);
+        return;
+      }
+      if (config.rateLimitOnce) {
+        config.rateLimitOnce = false;
+        sendJson(res, 429, googleErrorPayload(429, "Rate limit exceeded", "rateLimitExceeded"));
+        return;
+      }
+      const shouldFailChunk =
+        config.failChunkOnce !== null &&
+        (config.failChunkOnceAt === null || session.storedChunks === config.failChunkOnceAt);
+      if (shouldFailChunk && config.failChunkOnce === "dropBeforeStore") {
         config.failChunkOnce = null;
+        config.failChunkOnceAt = null;
         req.socket.destroy();
         return;
       }
       session.data = Buffer.concat([session.data, body]);
       session.received += body.length;
+      session.storedChunks += 1;
       state.uploadChunks.push({
         uploadId,
         start,
@@ -676,15 +733,25 @@ export async function startMockGoogle(options?: {
         totalBytes: total,
         bytes: body.length,
       });
-      if (config.failChunkOnce === "status500") {
+      if (shouldFailChunk && config.failChunkOnce === "status500") {
         config.failChunkOnce = null;
+        config.failChunkOnceAt = null;
         sendJson(res, 500, googleErrorPayload(500, "Backend Error", "backendError"));
         return;
       }
-      if (config.failChunkOnce === "dropAfterStore") {
+      if (shouldFailChunk && config.failChunkOnce === "dropAfterStore") {
         config.failChunkOnce = null;
+        config.failChunkOnceAt = null;
         req.socket.destroy();
         return;
+      }
+      if (
+        session.received < session.totalBytes &&
+        config.expireSessionAfterChunks !== null &&
+        session.storedChunks >= config.expireSessionAfterChunks
+      ) {
+        config.expireSessionAfterChunks = null;
+        sessions.delete(uploadId);
       }
       if (session.received >= session.totalBytes) {
         session.completed = true;
