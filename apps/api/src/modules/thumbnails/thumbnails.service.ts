@@ -11,6 +11,7 @@ import { ConfigService } from "@nestjs/config";
 import {
   THUMBNAIL_HEIGHT,
   THUMBNAIL_WIDTH,
+  ThumbnailConfigV1Schema,
   canonicalHash,
   canonicalize,
   createDefaultThumbnailConfig,
@@ -99,11 +100,20 @@ export class ThumbnailsService {
   }
 
   private parseConfig(configJson: string, label: string): ThumbnailConfigV1 {
+    let value: unknown;
     try {
-      return JSON.parse(configJson) as ThumbnailConfigV1;
+      value = JSON.parse(configJson);
     } catch {
       throw new BadRequestException(`Stored thumbnail config for ${label} is not valid JSON`);
     }
+    const parsed = ThumbnailConfigV1Schema.safeParse(value);
+    if (!parsed.success) {
+      const detail = parsed.error.issues
+        .map((issue) => `${issue.path.map(String).join(".") || "(root)"}: ${issue.message}`)
+        .join("; ");
+      throw new BadRequestException(`Stored thumbnail config for ${label} is invalid: ${detail}`);
+    }
+    return parsed.data;
   }
 
   private toRecord(row: {

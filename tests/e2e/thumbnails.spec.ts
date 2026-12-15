@@ -800,6 +800,88 @@ test("workflow 2: autosaves drafts, warns on unload and captures a trace still",
   );
   expect(draftAfterDiscard).toBeNull();
 
+  // Regression: an edit made immediately before in-app navigation is flushed
+  // even when the 250 ms draft debounce has not fired yet.
+  await page.evaluate(() => {
+    const original = window.setTimeout;
+    (
+      window as unknown as { __thumbnailOriginalSetTimeout: typeof window.setTimeout }
+    ).__thumbnailOriginalSetTimeout = original;
+    window.setTimeout = ((handler: TimerHandler, timeout?: number) =>
+      original.call(
+        window,
+        handler,
+        timeout === 250 ? 60_000 : timeout,
+      )) as typeof window.setTimeout;
+  });
+  await page.getByTestId("add-layer-shape").click();
+  await expect.poll(async () => (await studioState(page))?.layerCount).toBe(10);
+  await expect.poll(async () => (await studioState(page))?.dirty).toBe(true);
+  const draftBeforeNavigation = await page.evaluate(
+    (storageKey) => window.localStorage.getItem(storageKey),
+    draftStorageKey,
+  );
+  expect(draftBeforeNavigation).toBeNull();
+
+  await page.getByTestId("thumbnail-studio").getByRole("link").first().click();
+  await expect(page).toHaveURL(new RegExp(`/projects/${projectId}$`));
+  await expect(page.getByRole("heading", { level: 1, name: project.name })).toBeVisible({
+    timeout: 30_000,
+  });
+  const draftAfterNavigation = await page.evaluate(
+    ({ storageKey, thumbnailId }) => {
+      const raw = window.localStorage.getItem(storageKey);
+      if (!raw) {
+        return null;
+      }
+      const parsed = JSON.parse(raw) as {
+        thumbnailId: string | null;
+        config: { layers: unknown[] };
+      };
+      return {
+        thumbnailId: parsed.thumbnailId,
+        layers: parsed.config.layers.length,
+        expectedId: thumbnailId,
+      };
+    },
+    { storageKey: draftStorageKey, thumbnailId: savedId },
+  );
+  expect(draftAfterNavigation).toEqual({
+    thumbnailId: savedId,
+    layers: 10,
+    expectedId: savedId,
+  });
+
+  await page.evaluate(() => {
+    const original = (
+      window as unknown as { __thumbnailOriginalSetTimeout?: typeof window.setTimeout }
+    ).__thumbnailOriginalSetTimeout;
+    if (original) {
+      window.setTimeout = original;
+    }
+  });
+  await page.getByRole("link", { name: /Thumbnail Studio/ }).click();
+  await waitForStudioReady(page);
+  await expect.poll(async () => (await studioState(page))?.layerCount).toBe(10);
+  await expect(page.getByTestId("thumbnail-notice")).toContainText(
+    "Restored an unsaved local draft",
+  );
+  await page.getByTestId("discard-draft").click();
+  await expect.poll(async () => (await studioState(page))?.layerCount).toBe(9);
+  await expect.poll(async () => (await studioState(page))?.dirty).toBe(false);
+
+  // Corrupt drafts are ignored, reported as absent and removed from storage.
+  await page.evaluate(({ storageKey }) => window.localStorage.setItem(storageKey, "{not-json"), {
+    storageKey: draftStorageKey,
+  });
+  await page.reload();
+  await waitForStudioReady(page);
+  await expect.poll(async () => (await studioState(page))?.layerCount).toBe(9);
+  await expect(page.getByTestId("thumbnail-notice")).toHaveCount(0);
+  expect(
+    await page.evaluate((storageKey) => window.localStorage.getItem(storageKey), draftStorageKey),
+  ).toBeNull();
+
   const removedThumbnail = await request.delete(`${API_ORIGIN}/api/thumbnails/${savedId}`);
   expect(removedThumbnail.ok()).toBeTruthy();
   const cleanup = await request.delete(`${API_ORIGIN}/api/projects/${projectId}`);

@@ -11,6 +11,8 @@ import { HexChecksumSchema, IdSchema } from "./common.js";
 export const THUMBNAIL_WIDTH = 1280;
 export const THUMBNAIL_HEIGHT = 720;
 export const THUMBNAIL_CONFIG_VERSION = 1;
+export const THUMBNAIL_MAX_LAYERS = 80;
+export const THUMBNAIL_MAX_GUIDES = 24;
 
 export const THUMBNAIL_FONT_KEYS = ["bebas-neue", "archivo-black", "inter"] as const;
 export const ThumbnailFontKeySchema = z.enum(THUMBNAIL_FONT_KEYS);
@@ -264,8 +266,12 @@ export const ThumbnailConfigV1Schema = z
   .object({
     version: z.literal(THUMBNAIL_CONFIG_VERSION),
     canvas: ThumbnailCanvasSchema,
-    layers: z.array(ThumbnailLayerSchema).max(80, "A thumbnail may contain at most 80 layers"),
-    guides: z.array(ThumbnailGuideSchema).max(24, "A thumbnail may contain at most 24 guides"),
+    layers: z
+      .array(ThumbnailLayerSchema)
+      .max(THUMBNAIL_MAX_LAYERS, "A thumbnail may contain at most 80 layers"),
+    guides: z
+      .array(ThumbnailGuideSchema)
+      .max(THUMBNAIL_MAX_GUIDES, "A thumbnail may contain at most 24 guides"),
   })
   .strict()
   .superRefine((config, context) => {
@@ -279,6 +285,17 @@ export const ThumbnailConfigV1Schema = z
         });
       }
       seen.add(layer.id);
+    });
+    const seenGuides = new Set<string>();
+    config.guides.forEach((guide, index) => {
+      if (seenGuides.has(guide.id)) {
+        context.addIssue({
+          code: "custom",
+          path: ["guides", index, "id"],
+          message: `Duplicate guide id "${guide.id}"`,
+        });
+      }
+      seenGuides.add(guide.id);
     });
   });
 

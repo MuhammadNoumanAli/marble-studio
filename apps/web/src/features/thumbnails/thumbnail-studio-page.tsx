@@ -45,7 +45,7 @@ import {
   Unlock,
   Upload,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api } from "@/lib/api";
 import { formatBytes, formatDate } from "@/lib/format";
@@ -222,6 +222,15 @@ export function ThumbnailStudioPage() {
   const assets = useMemo(() => new ThumbnailAssetCache(), []);
   const initializedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const draftSnapshotRef = useRef<ThumbnailDraft | null>(null);
+
+  const flushDraftSnapshot = useCallback(() => {
+    const draft = draftSnapshotRef.current;
+    if (!draft) {
+      return;
+    }
+    localStorageSet(draftKey(draft.projectId, draft.thumbnailId), serializeDraft(draft));
+  }, []);
 
   const [editorLoaded, setEditorLoaded] = useState(false);
   const [thumbnailId, setThumbnailId] = useState<string | null>(null);
@@ -261,6 +270,7 @@ export function ThumbnailStudioPage() {
 
   const openSaved = useCallback(
     (record: ThumbnailRecord, options: { skipDraft?: boolean } = {}) => {
+      flushDraftSnapshot();
       const parsed = parseStoredConfig(record.configJson);
       if (!parsed.ok) {
         setActionError(`Thumbnail "${record.name}" could not be loaded: ${parsed.error}`);
@@ -274,9 +284,11 @@ export function ThumbnailStudioPage() {
       if (options.skipDraft) {
         localStorageRemove(key);
       } else {
-        const draft = parseDraft(localStorageGet(key));
+        const raw = localStorageGet(key);
+        const draft = parseDraft(raw);
         if (
           draft &&
+          draft.projectId === projectId &&
           draft.thumbnailId === record.id &&
           draft.baseConfigHash === record.configHash
         ) {
@@ -297,7 +309,7 @@ export function ThumbnailStudioPage() {
             setDraftSavedAt(null);
           }
         } else {
-          if (draft) {
+          if (raw) {
             localStorageRemove(key);
           }
           setDraftSavedAt(null);
@@ -320,11 +332,12 @@ export function ThumbnailStudioPage() {
       setEditorLoaded(true);
       setSearchParams({ thumbnail: record.id }, { replace: true });
     },
-    [projectId, setSearchParams],
+    [flushDraftSnapshot, projectId, setSearchParams],
   );
 
   const beginNew = useCallback(
     (options: { skipDraft?: boolean } = {}) => {
+      flushDraftSnapshot();
       const defaultRace = races[0] ?? null;
       const defaultConfig = createDefaultThumbnailConfig({
         projectName: project?.name,
@@ -340,8 +353,9 @@ export function ThumbnailStudioPage() {
       if (options.skipDraft) {
         localStorageRemove(key);
       } else {
-        const draft = parseDraft(localStorageGet(key));
-        if (draft && draft.thumbnailId === null) {
+        const raw = localStorageGet(key);
+        const draft = parseDraft(raw);
+        if (draft && draft.projectId === projectId && draft.thumbnailId === null) {
           const differs =
             canonicalize(draft.config) !== canonicalize(defaultConfig) ||
             draft.name !== defaultName ||
@@ -359,7 +373,7 @@ export function ThumbnailStudioPage() {
             setDraftSavedAt(null);
           }
         } else {
-          if (draft) {
+          if (raw) {
             localStorageRemove(key);
           }
           setDraftSavedAt(null);
@@ -381,7 +395,7 @@ export function ThumbnailStudioPage() {
       setEditorLoaded(true);
       setSearchParams({}, { replace: true });
     },
-    [project?.name, projectId, races, setSearchParams],
+    [flushDraftSnapshot, project?.name, projectId, races, setSearchParams],
   );
 
   // Load fonts once so canvas preview and exports use the bundled OFL faces.
@@ -431,6 +445,24 @@ export function ThumbnailStudioPage() {
     }
   }, [config, selectedId]);
 
+  // Keep the newest unsaved snapshot available synchronously for flushes on
+  // navigation, record switches and unmount before the 250 ms debounce fires.
+  useLayoutEffect(() => {
+    draftSnapshotRef.current =
+      editorLoaded && dirty
+        ? {
+            version: 1,
+            projectId,
+            thumbnailId,
+            name,
+            raceId,
+            config,
+            baseConfigHash: savedConfigHash,
+            savedAt: new Date().toISOString(),
+          }
+        : null;
+  }, [editorLoaded, dirty, projectId, thumbnailId, name, raceId, config, savedConfigHash]);
+
   // Autosave drafts for accidental navigation; remove once saved.
   useEffect(() => {
     if (!editorLoaded) {
@@ -442,17 +474,11 @@ export function ThumbnailStudioPage() {
       setDraftSavedAt(null);
       return;
     }
+    const draft = draftSnapshotRef.current;
+    if (!draft) {
+      return;
+    }
     const timer = window.setTimeout(() => {
-      const draft: ThumbnailDraft = {
-        version: 1,
-        projectId,
-        thumbnailId,
-        name,
-        raceId,
-        config,
-        baseConfigHash: savedConfigHash,
-        savedAt: new Date().toISOString(),
-      };
       if (localStorageSet(key, serializeDraft(draft))) {
         setDraftSavedAt(draft.savedAt);
       }
@@ -460,18 +486,27 @@ export function ThumbnailStudioPage() {
     return () => window.clearTimeout(timer);
   }, [editorLoaded, dirty, projectId, thumbnailId, name, raceId, config, savedConfigHash]);
 
+  // Flush the very latest edit if the editor unmounts before the debounce fires.
+  useEffect(
+    () => () => {
+      flushDraftSnapshot();
+    },
+    [flushDraftSnapshot],
+  );
+
   // Warn on tab close when there are unsaved edits.
   useEffect(() => {
     if (!dirty) {
       return;
     }
     const handler = (event: BeforeUnloadEvent) => {
+      flushDraftSnapshot();
       event.preventDefault();
       event.returnValue = "";
     };
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
-  }, [dirty]);
+  }, [dirty, flushDraftSnapshot]);
 
   const pushConfig = useCallback((next: ThumbnailConfigV1) => {
     setHistory((state) => commitHistory(state, next));
@@ -517,12 +552,16 @@ export function ThumbnailStudioPage() {
     if (!selectedId) {
       return;
     }
-    const existing = new Set(config.layers.map((layer) => layer.id));
-    const next = duplicateLayer(config, selectedId);
-    const added = next.layers.find((layer) => !existing.has(layer.id));
-    pushConfig(next);
-    if (added) {
-      setSelectedId(added.id);
+    try {
+      const existing = new Set(config.layers.map((layer) => layer.id));
+      const next = duplicateLayer(config, selectedId);
+      const added = next.layers.find((layer) => !existing.has(layer.id));
+      pushConfig(next);
+      if (added) {
+        setSelectedId(added.id);
+      }
+    } catch (error) {
+      setActionError(errorMessage(error));
     }
   }, [config, pushConfig, selectedId]);
 
@@ -714,11 +753,11 @@ export function ThumbnailStudioPage() {
       setActionError(null);
       try {
         await api.thumbnails.remove(record.id);
-        localStorageRemove(draftKey(projectId, record.id));
         thumbnailsQuery.reload();
         if (thumbnailId === record.id) {
           beginNew();
         }
+        localStorageRemove(draftKey(projectId, record.id));
       } catch (error) {
         setActionError(errorMessage(error));
       }

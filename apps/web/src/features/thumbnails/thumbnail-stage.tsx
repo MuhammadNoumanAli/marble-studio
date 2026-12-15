@@ -478,10 +478,10 @@ export function ThumbnailStage({
     <div className="space-y-2">
       <div
         ref={wrapperRef}
-        className="flex min-h-[220px] w-full items-center justify-center overflow-auto rounded-xl border border-border bg-[radial-gradient(circle_at_center,rgba(148,163,184,0.12),transparent_70%)] p-3"
+        className="flex min-h-[220px] w-full overflow-auto rounded-xl border border-border bg-[radial-gradient(circle_at_center,rgba(148,163,184,0.12),transparent_70%)] p-3"
       >
         <div
-          className="relative shrink-0 overflow-hidden rounded-lg shadow-2xl ring-1 ring-border"
+          className="relative m-auto shrink-0 overflow-hidden rounded-lg shadow-2xl ring-1 ring-border"
           style={{ width: displayWidth, height: displayHeight }}
         >
           <canvas

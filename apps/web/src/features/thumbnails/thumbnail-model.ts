@@ -1,5 +1,7 @@
 import {
   THUMBNAIL_HEIGHT,
+  THUMBNAIL_MAX_GUIDES,
+  THUMBNAIL_MAX_LAYERS,
   THUMBNAIL_WIDTH,
   ThumbnailConfigV1Schema,
   ThumbnailLayerSchema,
@@ -211,6 +213,9 @@ export function createLayer(
 }
 
 export function addLayer(config: ThumbnailConfigV1, layer: ThumbnailLayer): ThumbnailConfigV1 {
+  if (config.layers.length >= THUMBNAIL_MAX_LAYERS) {
+    throw new Error(`A thumbnail may contain at most ${THUMBNAIL_MAX_LAYERS} layers`);
+  }
   return { ...config, layers: [...config.layers, layer] };
 }
 
@@ -252,6 +257,9 @@ export function reorderLayer(
 }
 
 export function duplicateLayer(config: ThumbnailConfigV1, layerId: string): ThumbnailConfigV1 {
+  if (config.layers.length >= THUMBNAIL_MAX_LAYERS) {
+    throw new Error(`A thumbnail may contain at most ${THUMBNAIL_MAX_LAYERS} layers`);
+  }
   const layer = findLayer(config, layerId);
   if (!layer) {
     return config;
@@ -287,7 +295,7 @@ export function nextGuideId(config: ThumbnailConfigV1, axis: "x" | "y"): string 
 }
 
 export function addGuide(config: ThumbnailConfigV1, axis: "x" | "y"): ThumbnailConfigV1 {
-  if (config.guides.length >= 24) {
+  if (config.guides.length >= THUMBNAIL_MAX_GUIDES) {
     return config;
   }
   const offsets = axis === "x" ? [0, -160, 160, -320, 320] : [0, -120, 120, -240, 240];

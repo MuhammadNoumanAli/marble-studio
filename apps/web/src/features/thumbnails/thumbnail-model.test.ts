@@ -373,4 +373,21 @@ describe("thumbnail history and drafts", () => {
     expect(nextLayerId(config, "!!!")).toBe("layer");
     expect(nextLayerId(config, "fresh")).toBe("fresh");
   });
+
+  it("enforces the 80-layer limit in addLayer and duplicateLayer before saving", () => {
+    let config = emptyConfig();
+    for (let index = 0; index < 79; index += 1) {
+      config = addLayer(config, createLayer("flag", config));
+    }
+    expect(config.layers).toHaveLength(79);
+
+    const duplicated = duplicateLayer(config, config.layers[0]!.id);
+    expect(duplicated.layers).toHaveLength(80);
+    expect(ThumbnailConfigV1Schema.safeParse(duplicated).success).toBe(true);
+
+    expect(() => addLayer(duplicated, createLayer("flag", duplicated))).toThrow(
+      /at most 80 layers/,
+    );
+    expect(() => duplicateLayer(duplicated, duplicated.layers[0]!.id)).toThrow(/at most 80 layers/);
+  });
 });

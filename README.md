@@ -128,14 +128,15 @@ storage             Runtime data (database, traces, renders, exports); git-ignor
   shadow effects, text styling, and up to 24 guides. Configs canonicalize to the same JSON and
   SHA-256 hash in both places. `createDefaultThumbnailConfig` produces an eight-layer starter
   composition. Three OFL-1.1 fonts (`Bebas Neue`, `Archivo Black`, `Inter`) are bundled under
-  `assets/fonts/` with `manifest.json` and licenses and loaded through `@font-face` before any
-  rendering or export.
+  `assets/fonts/` with `manifest.json` and licenses and loaded through the FontFace API (awaiting
+  `document.fonts.ready`, with explicit errors instead of a silent system-font fallback) before
+  any rendering or export.
 - The API persists versioned thumbnail records (`GET/POST /api/projects/:projectId/thumbnails`,
   `GET/PATCH/DELETE /api/thumbnails/:id`). Updates validate the config, compute the canonical
   hash and clear stale export metadata only when the hash changes. `POST
 /api/thumbnails/:id/export` rejects a hash mismatch with 409, inspects the uploaded base64
-  bytes as a real PNG or JPEG (signature, trailing data, format match and exact 1280×720
-  dimensions), stores `storage/thumbnails/<id>.<png|jpg>` and records format, bytes, checksum
+  bytes by signature and header (PNG IHDR / JPEG SOF) for format match and exact 1280×720
+  dimensions, stores `storage/thumbnails/<id>.<png|jpg>` and records format, bytes, checksum
   and timestamp. `GET /api/thumbnails/:id/file` streams the file with the stored checksum in
   `X-Thumbnail-Checksum` (CORS-exposed). `POST /api/projects/:projectId/thumbnails/assets`
   accepts validated PNG/JPEG backgrounds (upload or trace still) into `MediaAsset` rows served
@@ -147,17 +148,20 @@ storage             Runtime data (database, traces, renders, exports); git-ignor
   with Shift), guides with snapping, guide visibility, 60-step undo/redo and 25–100% plus fit
   zoom. A trace-still panel reads a completed run's stored trace in the shared preview scene and
   adds a 1280×720 JPEG capture as an image layer.
-- Drafts autosave to localStorage while the document is dirty and restore on return with an
-  explicit discard action; a `beforeunload` warning protects document unloads. Saved configs
-  reload with identical layers, guides, fonts and export history; PNG/JPEG export renders the
-  canvas, uploads the base64 image, persists the record and downloads the stored file, warning
-  when a PNG exceeds 2 MB.
+- Drafts autosave to localStorage while the document is dirty, flush on navigation/unmount, and
+  restore on return with an explicit discard action; a `beforeunload` warning protects document
+  unloads. Saved configs reload with identical layers, guides, fonts and export history; PNG/JPEG
+  export saves the config, renders the canvas, uploads the base64 image for validation and
+  storage, and downloads the rendered image (byte-identical to the stored export), warning when
+  a PNG exceeds 2 MB.
 
 **Verified**
 
-- Unit tests cover the shared thumbnail schema (6 tests: defaults, strict layer validation,
-  limits, canonical hash) and the editor model (13 tests: layer defaults, duplication, guide
-  placement, snapping candidates, resize anchoring and history).
+- Unit tests cover the shared thumbnail schema (13 tests: defaults, strict layer validation,
+  limits, duplicate IDs, canonical hash, fonts manifest/licenses) and the editor model (14 tests:
+  layer defaults, duplication, 80-layer and 24-guide caps, guide placement, snapping candidates,
+  resize anchoring and history) plus the text-layout fit helper (6 tests: no-op fit, boundary
+  height, iterative shrink, re-wrap and minimum size).
 - API integration tests verify versioned CRUD, canonical hash equality, stale-hash export
   rejection, exact 1280×720 PNG/JPEG inspection (including rejection of wrong dimensions or
   mismatched bytes), stored-file download with checksum, deletion cleanup and background asset
@@ -170,8 +174,10 @@ storage             Runtime data (database, traces, renders, exports); git-ignor
   file and browser download. After reload it confirms loaded fonts, identical layer properties
   and an identical re-exported PNG checksum and byte count. Workflow 2 captures a real trace
   still (a 1280×720 JPEG asset added as a 560×315 image layer), verifies draft autosave, dismisses
-  the `beforeunload` warning, restores the draft after SPA navigation and discards it cleanly.
-- `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm build`, `pnpm test` (33 files, 297
+  the `beforeunload` warning, restores the draft after SPA navigation (including edits still
+  inside the autosave debounce), discards it cleanly, and verifies corrupt drafts are removed
+  instead of restored.
+- `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm build`, `pnpm test` (34 files, 311
   tests) and `pnpm test:e2e` pass.
 
 **Deferred to Phase 10**

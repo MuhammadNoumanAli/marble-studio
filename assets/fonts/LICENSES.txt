@@ -1,7 +1,6 @@
-Fonts in this directory are bundled for the Thumbnail Studio Canvas 2D editor
-and the server-side font identity check. They are distributed under the SIL
-Open Font License 1.1 (OFL-1.1); the full license text for each family is kept
-next to its font file.
+Fonts in this directory are bundled for the Thumbnail Studio Canvas 2D editor.
+They are distributed under the SIL Open Font License 1.1 (OFL-1.1); the full
+license text for each family is kept next to its font file.
 
 Families
   Bebas Neue (bebas-neue/BebasNeue-Regular.ttf)

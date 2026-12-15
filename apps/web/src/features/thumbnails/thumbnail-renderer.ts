@@ -8,6 +8,7 @@ import {
   type ThumbnailLayer,
 } from "@marble-studio/shared-types";
 import { API_ORIGIN } from "@/lib/api";
+import { fitWrappedTextBlock } from "./thumbnail-text-fit";
 
 let fontsPromise: Promise<void> | null = null;
 
@@ -692,14 +693,22 @@ function drawTextLayer(
 ): void {
   const text = layer.uppercase ? layer.text.toUpperCase() : layer.text;
   ctx.save();
-  ctx.font = cssFont(layer.fontKey, layer.fontSize, layer.fontWeight);
   ctx.textBaseline = "middle";
   ctx.textAlign = layer.align;
   if ("letterSpacing" in ctx) {
     ctx.letterSpacing = `${layer.letterSpacing}px`;
   }
-  const lines = wrapText(ctx, text, Math.max(1, width));
-  const lineHeight = layer.fontSize * layer.lineHeight;
+  const { fontSize, lines } = fitWrappedTextBlock({
+    fontSize: layer.fontSize,
+    lineHeight: layer.lineHeight,
+    maxHeight: height,
+    wrap: (size) => {
+      ctx.font = cssFont(layer.fontKey, size, layer.fontWeight);
+      return wrapText(ctx, text, Math.max(1, width));
+    },
+  });
+  ctx.font = cssFont(layer.fontKey, fontSize, layer.fontWeight);
+  const lineHeight = fontSize * layer.lineHeight;
   const totalHeight = lines.length * lineHeight;
   let startY = 0;
   if (layer.verticalAlign === "middle") {
