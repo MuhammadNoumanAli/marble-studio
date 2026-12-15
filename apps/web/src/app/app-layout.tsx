@@ -62,7 +62,7 @@ function Sidebar() {
       <div className="border-t border-border p-4">
         <p className="text-[11px] uppercase tracking-wider text-muted-foreground">Build</p>
         <p className="mt-1 text-xs text-sidebar-foreground/70">
-          Phase 3 — countries and marble materials
+          Phase 10 — YouTube OAuth and upload management
         </p>
       </div>
     </div>

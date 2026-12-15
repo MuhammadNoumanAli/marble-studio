@@ -15,6 +15,8 @@ import type {
   ThumbnailUpdate,
   TrackCreate,
   TrackUpdate,
+  YoutubeUploadCreate,
+  YoutubeUploadUpdate,
 } from "@marble-studio/shared-types";
 import type {
   ApiErrorDetail,
@@ -35,6 +37,10 @@ import type {
   ThumbnailRecord,
   TrackRecord,
   VideoExportList,
+  YouTubeAccountRecord,
+  YouTubeConnectResponse,
+  YouTubeDisconnectResponse,
+  YouTubeUploadRecord,
 } from "./types";
 
 export const API_ORIGIN = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:4000";
@@ -234,6 +240,36 @@ export const api = {
         { method: "POST", body: JSON.stringify(input) },
       ),
     fileUrl: (id: string) => `${API_ORIGIN}/api/thumbnails/${encodeURIComponent(id)}/file`,
+  },
+  youtube: {
+    connect: () => request<YouTubeConnectResponse>("/youtube/connect"),
+    accounts: () => request<YouTubeAccountRecord[]>("/youtube/accounts"),
+    disconnect: (id: string) =>
+      request<YouTubeDisconnectResponse>(`/youtube/accounts/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+  },
+  uploads: {
+    list: () => request<YouTubeUploadRecord[]>("/uploads"),
+    get: (id: string) => request<YouTubeUploadRecord>(`/uploads/${encodeURIComponent(id)}`),
+    create: (input: YoutubeUploadCreate) =>
+      request<YouTubeUploadRecord>("/uploads", {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    update: (id: string, input: YoutubeUploadUpdate) =>
+      request<YouTubeUploadRecord>(`/uploads/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(input),
+      }),
+    approve: (id: string) =>
+      request<YouTubeUploadRecord>(`/uploads/${encodeURIComponent(id)}/approve`, {
+        method: "POST",
+      }),
+    cancel: (id: string) =>
+      request<YouTubeUploadRecord>(`/uploads/${encodeURIComponent(id)}/cancel`, {
+        method: "POST",
+      }),
   },
   media: {
     uploadGlb: (projectId: string, input: GlbUpload) =>

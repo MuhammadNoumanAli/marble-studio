@@ -6,6 +6,9 @@ import type {
   RaceStatus,
   RaceType,
   RenderJobOptions,
+  YoutubeAccountStatus,
+  YoutubePrivacyStatus,
+  YoutubeUploadStatus,
 } from "@marble-studio/shared-types";
 import type { RaceEvent, RaceResult } from "@marble-studio/race-engine";
 
@@ -340,4 +343,93 @@ export interface ApiErrorDetail {
   path: string;
   code: string;
   message: string;
+}
+
+export interface YouTubeConnectResponse {
+  authorizationUrl: string;
+  state: string;
+  expiresAt: string;
+  scopes: string[];
+}
+
+export interface YouTubeAccountRecord {
+  id: string;
+  channelId: string;
+  channelTitle: string;
+  avatarUrl: string | null;
+  status: YoutubeAccountStatus;
+  scopes: string[];
+  tokenExpiresAt: string;
+  channelUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface YouTubeDisconnectResponse {
+  ok: true;
+  account: YouTubeAccountRecord;
+}
+
+export interface YouTubeUploadAccount {
+  id: string;
+  channelId: string;
+  channelTitle: string;
+  avatarUrl: string | null;
+  status: YoutubeAccountStatus;
+}
+
+export interface YouTubeUploadVideoExport {
+  id: string;
+  renderJobId: string;
+  raceId: string;
+  raceName: string;
+  projectId: string;
+  projectName: string;
+  relativePath: string;
+  format: string;
+  width: number;
+  height: number;
+  fps: number;
+  durationSec: number;
+  bytes: number;
+  checksum: string;
+  createdAt: string;
+  downloadUrl: string;
+}
+
+export interface YouTubeUploadThumbnail {
+  id: string;
+  name: string;
+  projectId: string;
+  exportFormat: string | null;
+  exportBytes: number | null;
+  exportChecksum: string | null;
+  exportedAt: string | null;
+  exportUrl: string | null;
+}
+
+export interface YouTubeUploadRecord {
+  id: string;
+  accountId: string;
+  account: YouTubeUploadAccount;
+  videoExportId: string;
+  videoExport: YouTubeUploadVideoExport | null;
+  thumbnailId: string | null;
+  thumbnail: YouTubeUploadThumbnail | null;
+  youtubeVideoId: string | null;
+  youtubeUrl: string | null;
+  status: YoutubeUploadStatus;
+  title: string;
+  description: string;
+  tags: string[];
+  categoryId: string;
+  playlistId: string | null;
+  privacyStatus: YoutubePrivacyStatus;
+  publishAt: string | null;
+  progress: number;
+  errorMessage: string | null;
+  approvedAt: string | null;
+  uploadedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 }

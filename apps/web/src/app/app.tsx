@@ -63,6 +63,12 @@ const ThumbnailStudioPage = lazy(() =>
   })),
 );
 
+const YoutubeManagerPage = lazy(() =>
+  import("@/features/youtube/youtube-manager-page").then((module) => ({
+    default: module.YoutubeManagerPage,
+  })),
+);
+
 export function App() {
   return (
     <AppErrorBoundary>
@@ -143,7 +149,14 @@ export function App() {
               </Suspense>
             }
           />
-          <Route path="youtube" element={<NotAvailablePage title="YouTube Manager" phase="10" />} />
+          <Route
+            path="youtube"
+            element={
+              <Suspense fallback={<Skeleton className="h-96 w-full" />}>
+                <YoutubeManagerPage />
+              </Suspense>
+            }
+          />
           <Route path="settings" element={<SettingsPage />} />
           <Route
             path="*"
