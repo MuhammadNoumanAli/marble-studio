@@ -14,9 +14,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   COUNTRIES,
+  THUMBNAIL_HEIGHT,
+  THUMBNAIL_WIDTH,
   TRACK_ENVIRONMENT_KEYS,
   TRACK_SEGMENT_TYPES,
+  canonicalHash,
   canonicalize,
+  createDefaultThumbnailConfig,
   createTrackSegment,
   type TrackSegment,
 } from "@marble-studio/shared-types";
@@ -2468,4 +2472,327 @@ describe("Marble Studio API", () => {
       .expect(201);
     await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
   }, 60_000);
+
+  it("stores versioned thumbnail configs, exports exact 1280×720 images and serves assets", async () => {
+    const pngFixture = (width: number, height: number, marker: number): Buffer => {
+      const bytes = Buffer.alloc(36);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes, 0);
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      view.setUint32(8, 13, false);
+      bytes.write("IHDR", 12, "ascii");
+      view.setUint32(16, width, false);
+      view.setUint32(20, height, false);
+      bytes[24] = 8;
+      bytes[25] = 2;
+      bytes[35] = marker;
+      return bytes;
+    };
+    const jpegFixture = (width: number, height: number, marker: number): Buffer => {
+      const bytes = Buffer.alloc(24);
+      bytes[0] = 0xff;
+      bytes[1] = 0xd8;
+      bytes[2] = 0xff;
+      bytes[3] = 0xc0;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      view.setUint16(4, 17, false);
+      bytes[6] = 8;
+      view.setUint16(7, height, false);
+      view.setUint16(9, width, false);
+      bytes[11] = 3;
+      bytes[20] = marker;
+      bytes[21] = 0xff;
+      bytes[22] = 0xd9;
+      return bytes;
+    };
+    const sha256 = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
+
+    const project = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Thumbnail Project" })
+      .expect(201);
+    const projectId = project.body.id as string;
+    const otherProject = await request(baseUrl)
+      .post("/api/projects")
+      .send({ name: "Other Project" })
+      .expect(201);
+    const otherProjectId = otherProject.body.id as string;
+    const race = await request(baseUrl)
+      .post(`/api/projects/${projectId}/races`)
+      .send({ name: "Thumbnail Race", raceType: "FINISH_LINE", seed: "a1b2c3d4e5f60718" })
+      .expect(201);
+    const foreignRace = await request(baseUrl)
+      .post(`/api/projects/${otherProjectId}/races`)
+      .send({ name: "Foreign Race", raceType: "FINISH_LINE", seed: "0011223344556677" })
+      .expect(201);
+
+    // Default config creation.
+    const created = await request(baseUrl)
+      .post(`/api/projects/${projectId}/thumbnails`)
+      .send({ name: "Default Thumbnail" })
+      .expect(201);
+    expect(created.body).toMatchObject({
+      projectId,
+      name: "Default Thumbnail",
+      width: THUMBNAIL_WIDTH,
+      height: THUMBNAIL_HEIGHT,
+      configVersion: 1,
+      raceId: null,
+      exportFormat: null,
+      exportUrl: null,
+    });
+    const defaultConfig = JSON.parse(created.body.configJson) as {
+      canvas: { width: number; height: number };
+      layers: unknown[];
+    };
+    expect(defaultConfig.canvas).toMatchObject({ width: 1280, height: 720 });
+    expect(defaultConfig.layers.length).toBeGreaterThan(0);
+    expect(created.body.configHash).toBe(
+      await canonicalHash(createDefaultThumbnailConfig({ projectName: "Thumbnail Project" })),
+    );
+
+    // A race from another project is rejected on create and update.
+    await request(baseUrl)
+      .post(`/api/projects/${projectId}/thumbnails`)
+      .send({ name: "Wrong race", raceId: foreignRace.body.id })
+      .expect(404);
+    await request(baseUrl)
+      .patch(`/api/thumbnails/${created.body.id}`)
+      .send({ raceId: foreignRace.body.id })
+      .expect(404);
+    await request(baseUrl).get(`/api/thumbnails/${created.body.id}/file`).expect(404);
+
+    // Explicit config round-trip with a linked race.
+    const explicitConfig = createDefaultThumbnailConfig({
+      projectName: "Thumbnail Project",
+      raceName: "Thumbnail Race",
+    });
+    const linked = await request(baseUrl)
+      .post(`/api/projects/${projectId}/thumbnails`)
+      .send({ name: "Linked Thumbnail", raceId: race.body.id, config: explicitConfig })
+      .expect(201);
+    expect(linked.body.raceId).toBe(race.body.id);
+    expect(linked.body.race).toMatchObject({ id: race.body.id, name: "Thumbnail Race" });
+    expect(linked.body.configHash).toBe(await canonicalHash(explicitConfig));
+    expect(linked.body.configJson).toBe(canonicalize(explicitConfig));
+    expect(JSON.parse(linked.body.configJson)).toEqual(JSON.parse(canonicalize(explicitConfig)));
+
+    // Update edits the config, bumps the hash and clears any stale export.
+    const changedConfig = structuredClone(explicitConfig);
+    const titleLayer = changedConfig.layers.find((layer) => layer.id === "title");
+    if (!titleLayer || titleLayer.type !== "text") {
+      throw new Error("The default thumbnail config must contain a text title layer");
+    }
+    titleLayer.text = "GRAND FINAL";
+    const updated = await request(baseUrl)
+      .patch(`/api/thumbnails/${linked.body.id}`)
+      .send({ name: "Renamed Thumbnail", config: changedConfig })
+      .expect(200);
+    expect(updated.body.name).toBe("Renamed Thumbnail");
+    expect(updated.body.configHash).not.toBe(linked.body.configHash);
+    expect(updated.body.configHash).toBe(await canonicalHash(changedConfig));
+    expect(updated.body.configJson).toContain("GRAND FINAL");
+
+    const list = await request(baseUrl).get(`/api/projects/${projectId}/thumbnails`).expect(200);
+    expect(list.body).toHaveLength(2);
+    expect(list.body.map((row: { id: string }) => row.id)).toContain(linked.body.id);
+    const fetched = await request(baseUrl).get(`/api/thumbnails/${linked.body.id}`).expect(200);
+    expect(fetched.body.configHash).toBe(updated.body.configHash);
+    await request(baseUrl).get("/api/thumbnails/does-not-exist").expect(404);
+
+    // Export validation: hash conflict, format mismatch, wrong dimensions, bad bytes.
+    const hash = updated.body.configHash as string;
+    await request(baseUrl)
+      .post(`/api/thumbnails/${linked.body.id}/export`)
+      .send({
+        format: "png",
+        width: THUMBNAIL_WIDTH,
+        height: THUMBNAIL_HEIGHT,
+        dataBase64: pngFixture(1280, 720, 2).toString("base64"),
+        configHash: "0".repeat(64),
+      })
+      .expect(409);
+    await request(baseUrl)
+      .post(`/api/thumbnails/${linked.body.id}/export`)
+      .send({
+        format: "jpeg",
+        width: THUMBNAIL_WIDTH,
+        height: THUMBNAIL_HEIGHT,
+        dataBase64: pngFixture(1280, 720, 3).toString("base64"),
+        configHash: hash,
+      })
+      .expect(400);
+    await request(baseUrl)
+      .post(`/api/thumbnails/${linked.body.id}/export`)
+      .send({
+        format: "png",
+        width: THUMBNAIL_WIDTH,
+        height: THUMBNAIL_HEIGHT,
+        dataBase64: pngFixture(640, 360, 4).toString("base64"),
+        configHash: hash,
+      })
+      .expect(400);
+    await request(baseUrl)
+      .post(`/api/thumbnails/${linked.body.id}/export`)
+      .send({
+        format: "png",
+        width: THUMBNAIL_WIDTH,
+        height: THUMBNAIL_HEIGHT,
+        dataBase64: Buffer.from("not an image").toString("base64"),
+        configHash: hash,
+      })
+      .expect(400);
+    await request(baseUrl)
+      .post(`/api/thumbnails/${linked.body.id}/export`)
+      .send({
+        format: "png",
+        width: 1280,
+        height: 600,
+        dataBase64: pngFixture(1280, 720, 5).toString("base64"),
+        configHash: hash,
+      })
+      .expect(400);
+
+    // Valid PNG export is stored, checksummed and downloadable with CORS access.
+    const pngBytes = pngFixture(1280, 720, 6);
+    const exported = await request(baseUrl)
+      .post(`/api/thumbnails/${linked.body.id}/export`)
+      .send({
+        format: "png",
+        width: THUMBNAIL_WIDTH,
+        height: THUMBNAIL_HEIGHT,
+        dataBase64: pngBytes.toString("base64"),
+        configHash: hash,
+      })
+      .expect(201);
+    expect(exported.body).toMatchObject({
+      exportFormat: "png",
+      exportBytes: pngBytes.length,
+      exportChecksum: sha256(pngBytes),
+      exportUrl: `/api/thumbnails/${linked.body.id}/file`,
+    });
+    expect(exported.body.exportedAt).toBeTruthy();
+    const download = await fetch(`${baseUrl}/api/thumbnails/${linked.body.id}/file`, {
+      headers: { Origin: "http://localhost:5173" },
+    });
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-type")).toMatch(/^image\/png/);
+    expect(download.headers.get("x-thumbnail-checksum")).toBe(sha256(pngBytes));
+    expect(download.headers.get("access-control-expose-headers")).toContain("X-Thumbnail-Checksum");
+    const downloadBytes = Buffer.from(await download.arrayBuffer());
+    expect(Buffer.compare(downloadBytes, pngBytes)).toBe(0);
+
+    // Changing the config invalidates the export record and removes the old file.
+    const secondConfig = structuredClone(changedConfig);
+    secondConfig.canvas.background = "#101010";
+    const reconfigured = await request(baseUrl)
+      .patch(`/api/thumbnails/${linked.body.id}`)
+      .send({ config: secondConfig, raceId: null })
+      .expect(200);
+    expect(reconfigured.body.raceId).toBeNull();
+    expect(reconfigured.body.exportUrl).toBeNull();
+    expect(reconfigured.body.exportFormat).toBeNull();
+    expect(reconfigured.body.exportBytes).toBeNull();
+    await request(baseUrl).get(`/api/thumbnails/${linked.body.id}/file`).expect(404);
+
+    // JPEG export against the new hash.
+    const jpegBytes = jpegFixture(1280, 720, 7);
+    const jpegExport = await request(baseUrl)
+      .post(`/api/thumbnails/${linked.body.id}/export`)
+      .send({
+        format: "jpeg",
+        width: THUMBNAIL_WIDTH,
+        height: THUMBNAIL_HEIGHT,
+        dataBase64: jpegBytes.toString("base64"),
+        configHash: reconfigured.body.configHash,
+      })
+      .expect(201);
+    expect(jpegExport.body).toMatchObject({
+      exportFormat: "jpeg",
+      exportBytes: jpegBytes.length,
+      exportChecksum: sha256(jpegBytes),
+    });
+    const jpegDownload = await request(baseUrl)
+      .get(`/api/thumbnails/${linked.body.id}/file`)
+      .expect(200);
+    expect(jpegDownload.headers["content-type"]).toMatch(/^image\/jpeg/);
+    expect(jpegDownload.headers["x-thumbnail-checksum"]).toBe(sha256(jpegBytes));
+
+    // Asset upload accepts PNG/JPEG, records metadata and serves through /api/media.
+    const assetBytes = pngFixture(640, 360, 8);
+    const uploaded = await request(baseUrl)
+      .post(`/api/projects/${projectId}/thumbnails/assets`)
+      .send({
+        name: "arena-backdrop.png",
+        mimeType: "image/png",
+        dataBase64: assetBytes.toString("base64"),
+        metadata: { source: "upload" },
+      })
+      .expect(201);
+    expect(uploaded.body.asset).toMatchObject({
+      projectId,
+      name: "arena-backdrop.png",
+      mimeType: "image/png",
+      bytes: assetBytes.length,
+      checksum: sha256(assetBytes),
+      width: 640,
+      height: 360,
+      source: "upload",
+      url: `/api/media/${uploaded.body.asset.id}`,
+    });
+    const media = await fetch(`${baseUrl}/api/media/${uploaded.body.asset.id}`, {
+      headers: { Origin: "http://localhost:5173" },
+    });
+    expect(media.status).toBe(200);
+    expect(media.headers.get("content-type")).toMatch(/^image\/png/);
+    const mediaBytes = Buffer.from(await media.arrayBuffer());
+    expect(Buffer.compare(mediaBytes, assetBytes)).toBe(0);
+
+    const traceStill = await request(baseUrl)
+      .post(`/api/projects/${projectId}/thumbnails/assets`)
+      .send({
+        name: "trace-still.jpg",
+        mimeType: "image/jpeg",
+        dataBase64: jpegFixture(1280, 720, 9).toString("base64"),
+        metadata: {
+          source: "trace-still",
+          raceId: race.body.id,
+          runId: "run-trace-still",
+          tick: 120,
+        },
+      })
+      .expect(201);
+    expect(traceStill.body.asset).toMatchObject({
+      mimeType: "image/jpeg",
+      width: 1280,
+      height: 720,
+      source: "trace-still",
+    });
+    await request(baseUrl)
+      .post(`/api/projects/${projectId}/thumbnails/assets`)
+      .send({
+        name: "mismatch.png",
+        mimeType: "image/png",
+        dataBase64: jpegFixture(1280, 720, 10).toString("base64"),
+      })
+      .expect(400);
+    await request(baseUrl)
+      .post(`/api/projects/${projectId}/thumbnails/assets`)
+      .send({
+        name: "bad.png",
+        mimeType: "image/png",
+        dataBase64: Buffer.from("definitely not a png").toString("base64"),
+      })
+      .expect(400);
+
+    // Deleting removes records and stored export files.
+    const removed = await request(baseUrl).delete(`/api/thumbnails/${linked.body.id}`).expect(200);
+    expect(removed.body).toMatchObject({ ok: true, id: linked.body.id });
+    expect(removed.body.filesRemoved).toBeGreaterThanOrEqual(1);
+    await request(baseUrl).get(`/api/thumbnails/${linked.body.id}`).expect(404);
+    expect(existsSync(path.join(storageRoot, "thumbnails", `${linked.body.id}.jpg`))).toBe(false);
+    expect(existsSync(path.join(storageRoot, "thumbnails", `${linked.body.id}.png`))).toBe(false);
+
+    await request(baseUrl).delete(`/api/projects/${projectId}`).expect(200);
+    await request(baseUrl).delete(`/api/projects/${otherProjectId}`).expect(200);
+  });
 });

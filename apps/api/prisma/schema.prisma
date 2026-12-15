@@ -237,17 +237,23 @@ model MediaAsset {
 }
 
 model Thumbnail {
-  id          String   @id @default(cuid())
-  projectId   String
-  raceId      String?
-  name        String
-  width       Int      @default(1280)
-  height      Int      @default(720)
-  configJson  String
-  previewPath String?
-  exportPath  String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id             String    @id @default(cuid())
+  projectId      String
+  raceId         String?
+  name           String
+  width          Int       @default(1280)
+  height         Int       @default(720)
+  configVersion  Int       @default(1)
+  configJson     String
+  configHash     String    @default("")
+  previewPath    String?
+  exportPath     String?
+  exportFormat   String?
+  exportBytes    Int?
+  exportChecksum String?
+  exportedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 
   project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
   race    Race?   @relation(fields: [raceId], references: [id], onDelete: SetNull)

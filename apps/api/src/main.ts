@@ -32,6 +32,7 @@ async function bootstrap(): Promise<void> {
       "Content-Length",
       "Content-Disposition",
       "ETag",
+      "X-Thumbnail-Checksum",
     ],
   });
   app.useGlobalFilters(new AllExceptionsFilter());
