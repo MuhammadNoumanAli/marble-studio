@@ -17,6 +17,7 @@ import { SettingsModule } from "./modules/settings/settings.module.js";
 import { SimulationModule } from "./modules/simulation/simulation.module.js";
 import { ThumbnailsModule } from "./modules/thumbnails/thumbnails.module.js";
 import { TracksModule } from "./modules/tracks/tracks.module.js";
+import { YoutubeModule } from "./modules/youtube/youtube.module.js";
 
 @Module({
   imports: [
@@ -38,6 +39,7 @@ import { TracksModule } from "./modules/tracks/tracks.module.js";
     ExportsModule,
     RenderJobsModule,
     ThumbnailsModule,
+    YoutubeModule,
     MediaModule,
     ObstaclesModule,
     SettingsModule,

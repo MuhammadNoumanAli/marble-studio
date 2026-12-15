@@ -13,6 +13,15 @@ export interface RenderJobUpdateEvent {
   errorMessage: string | null;
 }
 
+export interface UploadUpdateEvent {
+  id: string;
+  accountId: string;
+  status: string;
+  progress: number;
+  youtubeVideoId: string | null;
+  errorMessage: string | null;
+}
+
 @WebSocketGateway({
   namespace: "/events",
   cors: { origin: ["http://localhost:5173", "http://127.0.0.1:5173"] },
@@ -45,6 +54,22 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       // database transition that already committed.
       this.logger.warn(
         `Could not emit job update: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  emitUploadUpdate(event: UploadUpdateEvent): void {
+    try {
+      this.server?.emit("upload.updated", event);
+      this.server?.emit("upload.progress", {
+        id: event.id,
+        status: event.status,
+        progress: event.progress,
+      });
+    } catch (error) {
+      // Realtime delivery is best-effort and must not undo a committed state change.
+      this.logger.warn(
+        `Could not emit upload update: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }
