@@ -299,6 +299,43 @@ export interface VideoExportList {
   };
 }
 
+/** A saved 1280×720 thumbnail config plus its latest export metadata. */
+export interface ThumbnailRecord {
+  id: string;
+  projectId: string;
+  raceId: string | null;
+  race: { id: string; name: string } | null;
+  name: string;
+  width: number;
+  height: number;
+  configVersion: number;
+  configJson: string;
+  configHash: string;
+  previewPath: string | null;
+  exportPath: string | null;
+  exportFormat: string | null;
+  exportBytes: number | null;
+  exportChecksum: string | null;
+  exportedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  exportUrl: string | null;
+}
+
+export interface ThumbnailAssetRecord {
+  id: string;
+  projectId: string;
+  type: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  checksum: string;
+  width: number;
+  height: number;
+  source: string;
+  url: string;
+}
+
 export interface ApiErrorDetail {
   path: string;
   code: string;

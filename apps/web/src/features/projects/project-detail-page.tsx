@@ -93,6 +93,8 @@ const modules: ProjectModule[] = [
     description: "1280×720 layered thumbnails with flags and winner emphasis.",
     icon: ImageIcon,
     to: "thumbnails",
+    available: true,
+    action: "Open studio",
   },
 ];
 

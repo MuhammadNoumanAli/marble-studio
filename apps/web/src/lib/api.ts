@@ -9,6 +9,10 @@ import type {
   RaceSimulateInput,
   RaceUpdate,
   RenderJobCreateInput,
+  ThumbnailAssetUpload,
+  ThumbnailCreate,
+  ThumbnailExport,
+  ThumbnailUpdate,
   TrackCreate,
   TrackUpdate,
 } from "@marble-studio/shared-types";
@@ -27,6 +31,8 @@ import type {
   RenderJobRecord,
   RunEventRecord,
   SeriesHeatRecord,
+  ThumbnailAssetRecord,
+  ThumbnailRecord,
   TrackRecord,
   VideoExportList,
 } from "./types";
@@ -197,6 +203,37 @@ export const api = {
         `/exports/${encodeURIComponent(id)}`,
         { method: "DELETE" },
       ),
+  },
+  thumbnails: {
+    list: (projectId: string) =>
+      request<ThumbnailRecord[]>(`/projects/${encodeURIComponent(projectId)}/thumbnails`),
+    get: (id: string) => request<ThumbnailRecord>(`/thumbnails/${encodeURIComponent(id)}`),
+    create: (projectId: string, input: ThumbnailCreate) =>
+      request<ThumbnailRecord>(`/projects/${encodeURIComponent(projectId)}/thumbnails`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    update: (id: string, input: ThumbnailUpdate) =>
+      request<ThumbnailRecord>(`/thumbnails/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(input),
+      }),
+    remove: (id: string) =>
+      request<{ ok: true; id: string; filesRemoved: number }>(
+        `/thumbnails/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+    exportImage: (id: string, input: ThumbnailExport) =>
+      request<ThumbnailRecord>(`/thumbnails/${encodeURIComponent(id)}/export`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    uploadAsset: (projectId: string, input: ThumbnailAssetUpload) =>
+      request<{ asset: ThumbnailAssetRecord }>(
+        `/projects/${encodeURIComponent(projectId)}/thumbnails/assets`,
+        { method: "POST", body: JSON.stringify(input) },
+      ),
+    fileUrl: (id: string) => `${API_ORIGIN}/api/thumbnails/${encodeURIComponent(id)}/file`,
   },
   media: {
     uploadGlb: (projectId: string, input: GlbUpload) =>

@@ -57,6 +57,12 @@ const ProductionPage = lazy(() =>
   })),
 );
 
+const ThumbnailStudioPage = lazy(() =>
+  import("@/features/thumbnails/thumbnail-studio-page").then((module) => ({
+    default: module.ThumbnailStudioPage,
+  })),
+);
+
 export function App() {
   return (
     <AppErrorBoundary>
@@ -131,7 +137,11 @@ export function App() {
           />
           <Route
             path="projects/:projectId/thumbnails"
-            element={<NotAvailablePage title="Thumbnail Studio" phase="9" />}
+            element={
+              <Suspense fallback={<Skeleton className="h-96 w-full" />}>
+                <ThumbnailStudioPage />
+              </Suspense>
+            }
           />
           <Route path="youtube" element={<NotAvailablePage title="YouTube Manager" phase="10" />} />
           <Route path="settings" element={<SettingsPage />} />
