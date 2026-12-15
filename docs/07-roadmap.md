@@ -285,6 +285,8 @@ Exit criteria
 
 ## Phase 9 — Thumbnail Studio (~2–3 days)
 
+Status: **implemented** — pending acceptance review.
+
 Scope
 
 - Canvas 2D layer editor at 1280×720: backgrounds, flags, marble cutouts, text, shapes, glow,

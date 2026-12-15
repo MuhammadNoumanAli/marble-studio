@@ -237,8 +237,10 @@ GET    /render-jobs/:id/logs     GET /render-jobs/:id/download
 GET    /media-assets             POST /media-assets         DELETE /media-assets/:id
 
 GET    /projects/:id/thumbnails  POST /projects/:id/thumbnails
-PATCH  /thumbnails/:id           DELETE /thumbnails/:id
-POST   /thumbnails/:id/export
+GET    /thumbnails/:id           PATCH /thumbnails/:id
+DELETE /thumbnails/:id           POST /thumbnails/:id/export
+GET    /thumbnails/:id/file
+POST   /projects/:projectId/thumbnails/assets
 
 GET    /youtube/connect          GET /youtube/oauth/callback
 GET    /youtube/accounts         DELETE /youtube/accounts/:id

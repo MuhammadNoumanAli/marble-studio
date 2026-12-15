@@ -19,7 +19,9 @@ MP4 downloads, and a production page for queueing and monitoring renders. Phase 
 audio engine (event-driven cue timeline, licensed music beds, fades, ducking and loudness
 normalization), WebAudio preview, intro/countdown/title/labels/leaderboard/winner/outro overlays
 for 16:9 and 9:16, FFmpeg audio muxing with `-movflags +faststart` and full MP4 validation,
-export records with checksums/downloads and a storage panel.
+export records with checksums/downloads and a storage panel. Phase 9 adds the Thumbnail Studio:
+a 1280×720 Canvas 2D layer editor with bundled OFL fonts, guides and snapping, undo/redo, zoom,
+trace-still capture, autosaved drafts, versioned configs and checksummed PNG/JPEG exports.
 
 The architecture package lives in [`docs/`](docs/). Scope comes from
 [`docs/07-roadmap.md`](docs/07-roadmap.md); measured results live in
@@ -98,10 +100,10 @@ while `pnpm dev` is active and never touches the development database.
 ## Layout
 
 ```
-apps/web            React 19 + Vite 7 SPA; /simulation, /flags and project-scoped designer, track builder, Race Day, replay, cameras and production; render.html capture runtime
+apps/web            React 19 + Vite 7 SPA; /simulation, /flags and project-scoped designer, track builder, Race Day, replay, cameras, thumbnail studio and production; render.html capture runtime
 apps/api            NestJS 12 (ESM) REST API + Socket.IO gateway + Prisma 7; render-job queue and token-guarded internal worker endpoints
 apps/render-worker  Node 22 worker: claim loop, Playwright Chromium capture, segment resume, FFmpeg remux and MP4 validation
-packages/shared-types    Zod schemas, enums, canonical JSON/hash, arena, countries, track geometry, camera timelines and GLB validation
+packages/shared-types    Zod schemas, enums, canonical JSON/hash, arena, countries, track geometry, camera timelines, thumbnail configs and GLB validation
 packages/simulation-core Seeded sfc32 PRNG, fixed 1/60 s clock, snapshots, slerp interpolation, MST1 trace writer/reader and checksums
 packages/race-engine    Heat state machine, series/tournament execution, events, templates and standings
 packages/camera-system  Rig presets, eased shot timeline evaluation, anchor resolution and 16:9/9:16 framing (Three math only)
@@ -110,10 +112,72 @@ packages/three-engine    WebGL2 renderer, quality presets, instanced marbles, fl
 packages/obstacle-library  Thirteen data-driven obstacle definitions, colliders, motion and metadata
 packages/ui         Theme tokens and shadcn-style primitives
 assets/flags        Generated 512×288 flag PNGs and LICENSES.txt (public-domain sources)
+assets/fonts        Bundled OFL-1.1 thumbnail fonts (Bebas Neue, Archivo Black, Inter) with manifest and licenses
 scripts             probes, benchmarks, segmentation PoC, disk check, country/flag generation and validation
-tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder, race-day, cameras and WebGL tests
+tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder, race-day, cameras, thumbnails and WebGL tests
 storage             Runtime data (database, traces, renders, exports); git-ignored
 ```
+
+## Phase 9 status
+
+**Implemented**
+
+- `shared-types` defines `ThumbnailConfigV1`, one strict Zod schema shared by the browser and
+  the API: a fixed 1280×720 canvas, up to 80 uniquely identified layers across eight
+  discriminated types (background, image, flag, marble, obstacle, text, shape, winner), glow and
+  shadow effects, text styling, and up to 24 guides. Configs canonicalize to the same JSON and
+  SHA-256 hash in both places. `createDefaultThumbnailConfig` produces an eight-layer starter
+  composition. Three OFL-1.1 fonts (`Bebas Neue`, `Archivo Black`, `Inter`) are bundled under
+  `assets/fonts/` with `manifest.json` and licenses and loaded through `@font-face` before any
+  rendering or export.
+- The API persists versioned thumbnail records (`GET/POST /api/projects/:projectId/thumbnails`,
+  `GET/PATCH/DELETE /api/thumbnails/:id`). Updates validate the config, compute the canonical
+  hash and clear stale export metadata only when the hash changes. `POST
+/api/thumbnails/:id/export` rejects a hash mismatch with 409, inspects the uploaded base64
+  bytes as a real PNG or JPEG (signature, trailing data, format match and exact 1280×720
+  dimensions), stores `storage/thumbnails/<id>.<png|jpg>` and records format, bytes, checksum
+  and timestamp. `GET /api/thumbnails/:id/file` streams the file with the stored checksum in
+  `X-Thumbnail-Checksum` (CORS-exposed). `POST /api/projects/:projectId/thumbnails/assets`
+  accepts validated PNG/JPEG backgrounds (upload or trace still) into `MediaAsset` rows served
+  by `GET /api/media/:id`.
+- `/projects/:projectId/thumbnails` is the Thumbnail Studio: a Canvas 2D editor that renders the
+  shared config at 1280×720 on its own stage and overlay canvases. It supports adding all eight
+  layer types, selection, visibility, locking, reordering, duplication and deletion, a full
+  property inspector with text presets, pointer drag/resize, arrow-key nudging (1 px / 10 px
+  with Shift), guides with snapping, guide visibility, 60-step undo/redo and 25–100% plus fit
+  zoom. A trace-still panel reads a completed run's stored trace in the shared preview scene and
+  adds a 1280×720 JPEG capture as an image layer.
+- Drafts autosave to localStorage while the document is dirty and restore on return with an
+  explicit discard action; a `beforeunload` warning protects document unloads. Saved configs
+  reload with identical layers, guides, fonts and export history; PNG/JPEG export renders the
+  canvas, uploads the base64 image, persists the record and downloads the stored file, warning
+  when a PNG exceeds 2 MB.
+
+**Verified**
+
+- Unit tests cover the shared thumbnail schema (6 tests: defaults, strict layer validation,
+  limits, canonical hash) and the editor model (13 tests: layer defaults, duplication, guide
+  placement, snapping candidates, resize anchoring and history).
+- API integration tests verify versioned CRUD, canonical hash equality, stale-hash export
+  rejection, exact 1280×720 PNG/JPEG inspection (including rejection of wrong dimensions or
+  mismatched bytes), stored-file download with checksum, deletion cleanup and background asset
+  upload/serving.
+- Playwright `thumbnails.spec.ts` runs two workflows. Workflow 1 builds an 11-layer composition
+  with a preset text layer, flag, winner badge and guides, exercises undo/redo, reorder, lock,
+  arrow nudges, drag/resize and zoom, saves it, and checks the stored config. It exports PNG
+  (under the 2 MB budget) and JPEG, inspecting real PNG IHDR and JPEG SOF dimensions at exactly
+  1280×720 and matching the SHA-256 checksum across the API record, response header, stored
+  file and browser download. After reload it confirms loaded fonts, identical layer properties
+  and an identical re-exported PNG checksum and byte count. Workflow 2 captures a real trace
+  still (a 1280×720 JPEG asset added as a 560×315 image layer), verifies draft autosave, dismisses
+  the `beforeunload` warning, restores the draft after SPA navigation and discards it cleanly.
+- `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm build`, `pnpm test` (33 files, 297
+  tests) and `pnpm test:e2e` pass.
+
+**Deferred to Phase 10**
+
+- YouTube OAuth, upload management and remote thumbnail setting. Phase 9 exports and stores
+  thumbnails locally only.
 
 ## Phase 8 status
 
@@ -186,11 +250,11 @@ audio WAV)`; the periodic `RENDER_DISK_FLOOR_GB` check stops capture at the next
 - `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm build`, `pnpm test` (31 files, 277
   tests) and `pnpm test:e2e` pass.
 
-**Deferred to Phase 9+**
+**Deferred to Phase 10+**
 
-- Thumbnail Studio, YouTube OAuth and upload. The Probe race ended on `TIME_LIMIT` with no
-  eliminations, so elimination announcements are covered by render overlay unit tests rather
-  than this export.
+- YouTube OAuth and upload. Thumbnail Studio was delivered in Phase 9. The Probe race ended on
+  `TIME_LIMIT` with no eliminations, so elimination announcements are covered by render overlay
+  unit tests rather than this export.
 
 ## Phase 7 status
 
