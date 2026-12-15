@@ -11,5 +11,6 @@ export * from "./schemas/media.js";
 export * from "./schemas/camera.js";
 export * from "./schemas/audio.js";
 export * from "./schemas/render.js";
+export * from "./schemas/thumbnail.js";
 export * from "./simulation/arena.js";
 export * from "./track/index.js";

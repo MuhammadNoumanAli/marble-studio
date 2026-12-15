@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "fonts": [
+    {
+      "id": "bebas-neue",
+      "name": "Bebas Neue",
+      "family": "Bebas Neue",
+      "file": "bebas-neue/BebasNeue-Regular.ttf",
+      "weight": "400",
+      "style": "normal",
+      "license": {
+        "name": "OFL-1.1",
+        "source": "https://github.com/google/fonts/tree/main/ofl/bebasneue",
+        "file": "bebas-neue/OFL.txt"
+      }
+    },
+    {
+      "id": "archivo-black",
+      "name": "Archivo Black",
+      "family": "Archivo Black",
+      "file": "archivo-black/ArchivoBlack-Regular.ttf",
+      "weight": "400",
+      "style": "normal",
+      "license": {
+        "name": "OFL-1.1",
+        "source": "https://github.com/google/fonts/tree/main/ofl/archivoblack",
+        "file": "archivo-black/OFL.txt"
+      }
+    },
+    {
+      "id": "inter",
+      "name": "Inter Variable",
+      "family": "Inter",
+      "file": "inter/Inter-Variable.ttf",
+      "weight": "100 900",
+      "style": "normal",
+      "license": {
+        "name": "OFL-1.1",
+        "source": "https://github.com/google/fonts/tree/main/ofl/inter",
+        "file": "inter/OFL.txt"
+      }
+    }
+  ]
+}

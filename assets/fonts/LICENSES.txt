@@ -1,0 +1,24 @@
+Fonts in this directory are bundled for the Thumbnail Studio Canvas 2D editor
+and the server-side font identity check. They are distributed under the SIL
+Open Font License 1.1 (OFL-1.1); the full license text for each family is kept
+next to its font file.
+
+Families
+  Bebas Neue (bebas-neue/BebasNeue-Regular.ttf)
+    Copyright 2019 The Bebas Neue Project Authors
+    https://github.com/google/fonts/tree/main/ofl/bebasneue
+    License: bebas-neue/OFL.txt
+
+  Archivo Black (archivo-black/ArchivoBlack-Regular.ttf)
+    Copyright 2017 The Archivo Black Project Authors
+    https://github.com/google/fonts/tree/main/ofl/archivoblack
+    License: archivo-black/OFL.txt
+
+  Inter Variable (inter/Inter-Variable.ttf)
+    Copyright 2016 The Inter Project Authors
+    https://github.com/google/fonts/tree/main/ofl/inter
+    License: inter/OFL.txt
+
+Manifest
+  manifest.json describes the font id, CSS family name, relative file path,
+  weight range and license record used by shared-types and the web editor.
