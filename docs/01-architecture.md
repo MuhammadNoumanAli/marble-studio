@@ -181,6 +181,9 @@ QUEUED → PREPARING → RENDERING → MUXING → COMPLETED
    action → `AWAITING_APPROVAL` → `UPLOADING`.
 5. Resumable upload progress is reported via REST + Socket.IO; failures are retryable; the
    thumbnail is set after the video exists. History is persisted.
+6. Upload drafts can be edited or cancelled before approval. The Google client uses Node's native
+   `fetch` against the OAuth and YouTube REST endpoints (no `googleapis` dependency), with
+   endpoint overrides so integration and E2E tests run against a deterministic mock server.
 
 ## 1.6 Data contracts
 
@@ -245,8 +248,8 @@ POST   /projects/:projectId/thumbnails/assets
 GET    /youtube/connect          GET /youtube/oauth/callback
 GET    /youtube/accounts         DELETE /youtube/accounts/:id
 GET    /uploads                  POST /uploads
+GET    /uploads/:id              PATCH /uploads/:id
 POST   /uploads/:id/approve      POST /uploads/:id/cancel
-GET    /uploads/:id
 
 GET    /settings                 PATCH /settings
 ```
@@ -256,8 +259,8 @@ Internal worker endpoints (`/api/internal`, worker token): `POST /jobs/claim`,
 
 ### Socket.IO events (`/events`)
 
-`job.updated`, `job.progress`, `simulation.updated`, `simulation.progress`, `upload.progress`,
-`system.stats`, `worker.status`.
+`job.updated`, `job.progress`, `simulation.updated`, `simulation.progress`, `upload.updated`,
+`upload.progress`, `system.stats`, `worker.status`.
 
 ### Render page ↔ worker WebSocket (`ws://127.0.0.1:4100/render`)
 

@@ -17,7 +17,7 @@ so logic does not leak between screens.
 | J | Video Production | `/projects/:id/production` | API `render-jobs`, `render-worker`, `video-engine` | 7/8 |
 | K | Audio Manager | inside production | `audio-engine`, FFmpeg mix graph | 8 |
 | L | Thumbnail Studio | `/projects/:id/thumbnails` | web canvas layer engine, API `thumbnails` | 9 |
-| M | YouTube Manager | `/youtube` | API `youtube`, `googleapis`, web `features/youtube` | 10 |
+| M | YouTube Manager | `/youtube` | API `youtube`, native `fetch` Google REST client, web `features/youtube` | 10 |
 | N | Settings | `/settings` | API `settings`, env validation | 1 |
 
 ## A. Dashboard

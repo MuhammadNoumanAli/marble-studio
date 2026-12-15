@@ -301,6 +301,8 @@ Exit criteria
 
 ## Phase 10 — YouTube OAuth and upload management (~2–3 days)
 
+Status: **implemented** — pending acceptance review.
+
 Scope
 
 - Google OAuth 2.0 with PKCE/state, offline tokens, AES-256-GCM encryption, channel management.

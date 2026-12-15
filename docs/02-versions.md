@@ -96,7 +96,7 @@ and no MSVC build tools exist, fall back to `@prisma/adapter-libsql` + `@libsql/
 | --- | --- | --- |
 | playwright | 1.66.0 | Chromium automation and frame capture |
 | @playwright/test | 1.66.0 | E2E tests |
-| googleapis | 191.0.0 | YouTube Data API v3 + OAuth |
+| (none — built-in `fetch`) | Node 22 | YouTube Data API v3 + OAuth REST client with endpoint overrides |
 | vitest | 5.1.2 | Unit/integration tests |
 | supertest | 7.x | HTTP assertion helper (resolve at install) |
 | tsx | 4.x | Run the render worker from TS in dev (resolve at install) |

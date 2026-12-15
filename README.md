@@ -21,7 +21,11 @@ normalization), WebAudio preview, intro/countdown/title/labels/leaderboard/winne
 for 16:9 and 9:16, FFmpeg audio muxing with `-movflags +faststart` and full MP4 validation,
 export records with checksums/downloads and a storage panel. Phase 9 adds the Thumbnail Studio:
 a 1280×720 Canvas 2D layer editor with bundled OFL fonts, guides and snapping, undo/redo, zoom,
-trace-still capture, autosaved drafts, versioned configs and checksummed PNG/JPEG exports.
+trace-still capture, autosaved drafts, versioned configs and checksummed PNG/JPEG exports. Phase 10
+adds YouTube Manager: server-side Google OAuth 2.0 with PKCE/state and AES-256-GCM token
+encryption, channel connect/reconnect/disconnect, upload drafts with metadata, playlist, privacy
+and scheduling, an explicit approval gate, resumable chunked uploads with retries and progress
+events, remote thumbnail setting and retained upload history.
 
 The architecture package lives in [`docs/`](docs/). Scope comes from
 [`docs/07-roadmap.md`](docs/07-roadmap.md); measured results live in
@@ -45,7 +49,8 @@ pnpm exec playwright install chromium
 
 Copy-Item .env.example apps\api\.env
 # edit apps\api\.env: DATABASE_URL, STORAGE_ROOT, FFMPEG_PATH,
-# WORKER_API_TOKEN, TOKEN_ENCRYPTION_KEY
+# WORKER_API_TOKEN, TOKEN_ENCRYPTION_KEY; for YouTube add
+# GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET from Google Cloud Console
 ```
 
 Generate secrets with Node:
@@ -114,9 +119,73 @@ packages/ui         Theme tokens and shadcn-style primitives
 assets/flags        Generated 512×288 flag PNGs and LICENSES.txt (public-domain sources)
 assets/fonts        Bundled OFL-1.1 thumbnail fonts (Bebas Neue, Archivo Black, Inter) with manifest and licenses
 scripts             probes, benchmarks, segmentation PoC, disk check, country/flag generation and validation
-tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder, race-day, cameras, thumbnails and WebGL tests
+tests/e2e           Playwright dashboard, simulation, flags, designer, track-builder, race-day, cameras, thumbnails, YouTube and WebGL tests
 storage             Runtime data (database, traces, renders, exports); git-ignored
 ```
+
+## Phase 10 status
+
+**Implemented**
+
+- `shared-types` defines strict YouTube schemas shared by the browser and the API: account
+  statuses (`CONNECTED`, `REAUTH_REQUIRED`, `REVOKED`), upload statuses (`DRAFT`,
+  `AWAITING_APPROVAL`, `UPLOADING`, `PROCESSING`, `PUBLISHED`, `SCHEDULED`, `FAILED`,
+  `CANCELLED`), privacy values, metadata/tag/category/playlist/schedule validation, create/update
+  and approve/cancel payloads, and token-free response shapes.
+- The API `youtube` module implements server-side Google OAuth 2.0 authorization-code flow with
+  PKCE S256, single-use 10-minute `state` and offline access with consent. Tokens are encrypted at
+  rest with AES-256-GCM (`v1:<iv>:<tag>:<ciphertext>`, AAD-bound, 32-byte key from
+  `TOKEN_ENCRYPTION_KEY`) and never returned by any endpoint. `GET /api/youtube/accounts`,
+  `DELETE /api/youtube/accounts/:id` and the `/api/youtube/connect` → `/api/youtube/oauth/callback`
+  redirect manage channels; disconnecting revokes at Google, clears stored tokens and keeps
+  history. A 401 during upload triggers a forced refresh; a failed refresh (`invalid_grant`) marks
+  the account `REAUTH_REQUIRED`, returns active uploads to `DRAFT` and retains history.
+- Upload records store title, description, tags, category, playlist, privacy (default `private`),
+  scheduled publish time, linked `VideoExport` and linked `Thumbnail`. Drafts are created,
+  edited (`PATCH /api/uploads/:id`) and cancelled without touching Google. Approval is an explicit
+  `POST /api/uploads/:id/approve` gate: only `DRAFT` records for a connected account can be
+  approved, the transition to `AWAITING_APPROVAL`/`UPLOADING` happens only after confirmation, and
+  unapproved uploads never reach `UPLOADING`. The native `fetch` Google client (no `googleapis`
+  dependency, endpoint overrides for tests) performs resumable uploads: resumable session init,
+  chunked `Content-Range` PUTs, 308 offset resume, status queries after network loss, exponential
+  backoff on retryable failures, non-retryable quota 403 handling with a clear message, remote
+  thumbnail upload, optional playlist insert and progress mapped 0–100. Progress and status are
+  exposed through REST and Socket.IO (`upload.updated`, `upload.progress`).
+- `/youtube` is the YouTube Manager: channel connect/reconnect/disconnect with status cards,
+  upload draft composer (export and exported-thumbnail selection with preview, metadata, tags,
+  category, playlist, privacy and schedule), draft editing, an approval dialog, live progress,
+  history rows with status badges, errors and `youtu.be` links, and clear quota guidance
+  (1,600 units/day ≈ 6 uploads).
+- Configuration adds `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, optional
+  Google endpoint overrides, `YOUTUBE_CHUNK_BYTES`, `YOUTUBE_RETRY_ATTEMPTS`,
+  `YOUTUBE_RETRY_BASE_MS` and `YOUTUBE_REQUEST_TIMEOUT_MS`. A deterministic mock Google server
+  (`apps/api/test/lib/mock-google.ts`, `scripts/mock-google-server.ts`) backs the API integration
+  and Playwright tests on port 4410 with test-only credentials and endpoint overrides.
+
+**Verified**
+
+- Unit tests cover the shared YouTube schema (6 tests), AES-256-GCM token crypto round-trip,
+  tamper/wrong-key rejection and format validation (5 tests) and the web upload model helpers
+  (8 tests). API integration tests (6 tests) cover OAuth state/PKCE/offline parameters and token
+  redaction, the approval gate, mock resumable upload with chunk offsets, thumbnail set, public
+  metadata and playlist insert, reauth marking with history retained, and disconnect/revocation.
+- Playwright `youtube.spec.ts` runs one end-to-end workflow against the real API, web UI and mock
+  Google server: connect (verifying PKCE S256, single-use state, offline access and scopes at the
+  mock), create a private draft and confirm no upload traffic occurs before approval, edit the
+  draft, cancel the approval dialog, approve and verify exact metadata, chunk offsets covering the
+  full file, thumbnail bytes/checksum and playlist insert; force a 401 plus `invalid_grant` to
+  observe `REAUTH_REQUIRED`, restored draft and retained history; reconnect and approve the
+  retained draft as a private upload; then disconnect, confirm token revocation and history
+  retention, reject new uploads with 409 and assert no access/refresh token, client secret,
+  encryption key or ciphertext appears in any API response or the DOM.
+- `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm build`, `pnpm test` (38 files, 336
+  tests) and `pnpm test:e2e` pass.
+
+**Deferred to Phase 11**
+
+- A live upload against a real Google Cloud project requires the user's own OAuth client
+  credentials and channel consent; the automated suite verifies the same HTTP flow against the
+  mock Google server. Phase 11 covers performance, backup/retention tooling and final docs.
 
 ## Phase 9 status
 

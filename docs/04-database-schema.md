@@ -314,8 +314,9 @@ model Thumbnail {
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  race    Race?   @relation(fields: [raceId], references: [id], onDelete: SetNull)
+  project  Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  race     Race?           @relation(fields: [raceId], references: [id], onDelete: SetNull)
+  uploads  YouTubeUpload[]
 
   @@index([projectId])
 }
@@ -361,6 +362,7 @@ model YouTubeUpload {
   id             String    @id @default(cuid())
   videoExportId  String?
   accountId      String
+  thumbnailId    String?
   youtubeVideoId String?
   status         String    @default("DRAFT") // DRAFT | AWAITING_APPROVAL | UPLOADING | PROCESSING | PUBLISHED | SCHEDULED | FAILED | CANCELLED
   title          String
@@ -379,9 +381,11 @@ model YouTubeUpload {
 
   videoExport VideoExport?   @relation(fields: [videoExportId], references: [id], onDelete: SetNull)
   account     YouTubeAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  thumbnail   Thumbnail?     @relation(fields: [thumbnailId], references: [id], onDelete: SetNull)
 
   @@index([status, createdAt])
   @@index([accountId])
+  @@index([thumbnailId])
 }
 ```
 
@@ -400,6 +404,7 @@ model YouTubeUpload {
 | VideoExport → YouTubeUpload | 1:N | `SetNull` to keep upload history |
 | YouTubeAccount → YouTubeUpload | 1:N | Cascade |
 | Project → Thumbnail | 1:N | Cascade |
+| Thumbnail → YouTubeUpload | 1:N | `SetNull` to keep upload history |
 | MediaAsset → Project | N:1 optional | `SetNull`; assets can be global |
 
 `Obstacle` is a **component library**, not a placed instance. Placed obstacles live inside
