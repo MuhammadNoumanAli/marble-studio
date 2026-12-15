@@ -233,6 +233,7 @@ export class GoogleYoutubeClient {
     metadata: ResumableUploadMetadata;
     totalBytes: number;
     contentType: string;
+    signal?: AbortSignal;
   }): Promise<string> {
     const snippet: Record<string, unknown> = {
       title: input.metadata.title,
@@ -250,16 +251,20 @@ export class GoogleYoutubeClient {
       status.publishAt = input.metadata.publishAt;
     }
     const url = `${this.uploadBase}/videos?uploadType=resumable&part=snippet,status`;
-    const response = await this.request(url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${input.accessToken}`,
-        "Content-Type": "application/json; charset=UTF-8",
-        "X-Upload-Content-Length": String(input.totalBytes),
-        "X-Upload-Content-Type": input.contentType,
+    const response = await this.request(
+      url,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${input.accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8",
+          "X-Upload-Content-Length": String(input.totalBytes),
+          "X-Upload-Content-Type": input.contentType,
+        },
+        body: JSON.stringify({ snippet, status }),
       },
-      body: JSON.stringify({ snippet, status }),
-    });
+      input.signal,
+    );
     if (!response.ok) {
       throw new GoogleApiError(response.status, await safeText(response));
     }
@@ -268,7 +273,11 @@ export class GoogleYoutubeClient {
     if (!location) {
       throw new GoogleNetworkError("YouTube did not return a resumable upload session URL.");
     }
-    return new URL(location, this.uploadBase).toString();
+    try {
+      return new URL(location, this.uploadBase).toString();
+    } catch {
+      throw new GoogleNetworkError("YouTube returned an invalid resumable upload session URL.");
+    }
   }
 
   async uploadChunk(input: {
@@ -294,7 +303,10 @@ export class GoogleYoutubeClient {
       },
       input.signal,
     );
-    return this.parseChunkResponse(response, end + 1);
+    // A 308 without a Range header means zero bytes of this request were
+    // committed, so the next attempt must resume from the request's start,
+    // not after its end (which would silently skip uncommitted bytes).
+    return this.parseChunkResponse(response, input.start);
   }
 
   async queryUploadStatus(input: {

@@ -63,6 +63,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       this.server?.emit("upload.updated", event);
       this.server?.emit("upload.progress", {
         id: event.id,
+        accountId: event.accountId,
         status: event.status,
         progress: event.progress,
       });

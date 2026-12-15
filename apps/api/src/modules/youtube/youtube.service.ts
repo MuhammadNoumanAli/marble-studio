@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { open, stat, type FileHandle } from "node:fs/promises";
+import { open, readFile, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import {
   BadRequestException,
@@ -7,6 +7,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnApplicationBootstrap,
   ServiceUnavailableException,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
@@ -102,7 +103,7 @@ class UploadStageError extends Error {
 }
 
 @Injectable()
-export class YoutubeService {
+export class YoutubeService implements OnApplicationBootstrap {
   private readonly logger = new Logger(YoutubeService.name);
   private readonly storageRoot: string;
   private readonly webOrigin: string;
@@ -125,6 +126,35 @@ export class YoutubeService {
     this.chunkBytes = config.get<number>("YOUTUBE_CHUNK_BYTES") ?? 4_194_304;
     this.retryAttempts = config.get<number>("YOUTUBE_RETRY_ATTEMPTS") ?? 3;
     this.retryBaseMs = config.get<number>("YOUTUBE_RETRY_BASE_MS") ?? 1_000;
+  }
+
+  /**
+   * Uploads run inside the API process, so an in-flight upload cannot survive a
+   * restart. Reconcile any non-terminal records left behind into an explicit
+   * failed state instead of showing a phantom active upload forever; retrying
+   * always requires a fresh explicit approval.
+   */
+  async onApplicationBootstrap(): Promise<void> {
+    try {
+      const recovered = await this.prisma.youTubeUpload.updateMany({
+        where: { status: { in: [...ACTIVE_UPLOAD_STATUSES] } },
+        data: {
+          status: "FAILED",
+          approvedAt: null,
+          errorMessage:
+            "Upload was interrupted when the API restarted before it finished. Approve the upload again to retry.",
+        },
+      });
+      if (recovered.count > 0) {
+        this.logger.warn(
+          `Recovered ${recovered.count} interrupted YouTube upload(s) after API restart; approval is required again`,
+        );
+      }
+    } catch (error) {
+      this.logger.error(
+        `Failed to reconcile interrupted YouTube uploads: ${error instanceof Error ? error.name : "unknown error"}`,
+      );
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -194,20 +224,23 @@ export class YoutubeService {
     state?: string;
     error?: string;
   }): Promise<string> {
+    const state = params.state?.trim();
     if (params.error) {
+      // A denied or failed authorization consumes its state too.
+      if (state) {
+        this.pendingOAuth.delete(state);
+      }
+      this.prunePendingOAuth();
       return this.webRedirect({
         error: params.error === "access_denied" ? "access_denied" : "oauth_failed",
       });
-    }
-    const state = params.state?.trim();
-    if (state) {
-      this.prunePendingOAuth();
     }
     const pending = state ? this.pendingOAuth.get(state) : undefined;
     if (state) {
       // State is single-use regardless of the exchange result.
       this.pendingOAuth.delete(state);
     }
+    this.prunePendingOAuth();
     if (!pending) {
       return this.webRedirect({ error: "invalid_state" });
     }
@@ -326,27 +359,9 @@ export class YoutubeService {
     if (!existing) {
       throw new NotFoundException(`YouTube account ${id} was not found`);
     }
-    let revokeTarget: string | null = null;
-    try {
-      const key = parseTokenEncryptionKey(this.tokenEncryptionKeyRaw);
-      if (existing.refreshTokenEnc) {
-        revokeTarget = decryptToken(existing.refreshTokenEnc, key);
-      } else if (existing.accessTokenEnc) {
-        revokeTarget = decryptToken(existing.accessTokenEnc, key);
-      }
-    } catch (error) {
-      this.logger.warn(
-        `Could not decrypt tokens for account ${id} during disconnect; skipping remote revoke`,
-      );
-      void error;
-    }
-    if (revokeTarget) {
-      const revoked = await this.client.revokeToken(revokeTarget);
-      if (!revoked) {
-        this.logger.warn(`Google token revocation for account ${id} did not succeed`);
-      }
-    }
 
+    // Stop in-flight uploads before waiting on remote revocation so no video
+    // bytes keep flowing to Google while the account is being disconnected.
     const activeUploads = await this.prisma.youTubeUpload.findMany({
       where: { accountId: id, status: { in: [...ACTIVE_UPLOAD_STATUSES] } },
       select: { id: true },
@@ -367,6 +382,27 @@ export class YoutubeService {
       });
       for (const upload of activeUploads) {
         await this.emitUploadSnapshot(upload.id);
+      }
+    }
+
+    let revokeTarget: string | null = null;
+    try {
+      const key = parseTokenEncryptionKey(this.tokenEncryptionKeyRaw);
+      if (existing.refreshTokenEnc) {
+        revokeTarget = decryptToken(existing.refreshTokenEnc, key);
+      } else if (existing.accessTokenEnc) {
+        revokeTarget = decryptToken(existing.accessTokenEnc, key);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Could not decrypt tokens for account ${id} during disconnect; skipping remote revoke`,
+      );
+      void error;
+    }
+    if (revokeTarget) {
+      const revoked = await this.client.revokeToken(revokeTarget);
+      if (!revoked) {
+        this.logger.warn(`Google token revocation for account ${id} did not succeed`);
       }
     }
 
@@ -549,7 +585,7 @@ export class YoutubeService {
         "Thumbnail must belong to the same project as the video export",
       );
     }
-    if (!row.exportPath || !row.exportFormat) {
+    if (!row.exportPath || !row.exportFormat || !row.exportChecksum) {
       throw new BadRequestException(
         "Thumbnail has not been exported yet. Export it from the Thumbnail Studio first.",
       );
@@ -698,8 +734,9 @@ export class YoutubeService {
     projectId: string;
     exportPath: string | null;
     exportFormat: string | null;
-  }): Promise<{ path: string; bytes: number; contentType: string }> {
-    if (!row.exportPath || !row.exportFormat) {
+    exportChecksum: string | null;
+  }): Promise<{ path: string; bytes: number; contentType: string; checksum: string }> {
+    if (!row.exportPath || !row.exportFormat || !row.exportChecksum) {
       throw new BadRequestException(
         "Thumbnail has not been exported yet. Export it from the Thumbnail Studio first.",
       );
@@ -724,6 +761,25 @@ export class YoutubeService {
         `Thumbnail is ${info.size} bytes; YouTube requires thumbnails of at most ${YOUTUBE_THUMBNAIL_MAX_BYTES} bytes (2 MB).`,
       );
     }
+    let bytes: Buffer;
+    try {
+      bytes = await readFile(filePath);
+    } catch {
+      throw new BadRequestException(
+        `Thumbnail export file for ${row.id} is missing from storage. Export the thumbnail again.`,
+      );
+    }
+    if (bytes.length !== info.size) {
+      throw new BadRequestException(
+        "Thumbnail export file changed while it was being read. Export the thumbnail again.",
+      );
+    }
+    const checksum = createHash("sha256").update(bytes).digest("hex");
+    if (checksum !== row.exportChecksum.trim().toLowerCase()) {
+      throw new BadRequestException(
+        "Thumbnail export file does not match its stored checksum. Export the thumbnail again.",
+      );
+    }
     const contentType =
       row.exportFormat === "png"
         ? "image/png"
@@ -735,7 +791,7 @@ export class YoutubeService {
         `Thumbnail export format ${row.exportFormat} is not supported by YouTube`,
       );
     }
-    return { path: filePath, bytes: info.size, contentType };
+    return { path: filePath, bytes: bytes.length, contentType, checksum };
   }
 
   async approveUpload(id: string) {
@@ -801,11 +857,14 @@ export class YoutubeService {
 
     this.validateSchedule(existing.publishAt, existing.privacyStatus);
 
+    // A monotonically increasing approval stamp identifies this approval run so
+    // a late runner from an earlier approval cannot overwrite a newer attempt.
+    const approvedAt = new Date(Math.max(Date.now(), (existing.approvedAt?.getTime() ?? 0) + 1));
     const claimed = await this.prisma.youTubeUpload.updateMany({
       where: { id, status: { in: ["DRAFT", "FAILED", "CANCELLED"] } },
       data: {
         status: "AWAITING_APPROVAL",
-        approvedAt: new Date(),
+        approvedAt,
         errorMessage: null,
         progress: 0,
       },
@@ -878,6 +937,7 @@ export class YoutubeService {
 
   private async persistAndEmit(params: {
     id: string;
+    approvedAt: Date;
     status?: string;
     progress: number;
     youtubeVideoId?: string | null;
@@ -898,7 +958,11 @@ export class YoutubeService {
       data.errorMessage = params.errorMessage;
     }
     const updated = await this.prisma.youTubeUpload.updateMany({
-      where: { id: params.id, status: { in: [...ACTIVE_UPLOAD_STATUSES] } },
+      where: {
+        id: params.id,
+        status: { in: [...ACTIVE_UPLOAD_STATUSES] },
+        approvedAt: params.approvedAt,
+      },
       data,
     });
     if (updated.count === 0) {
@@ -1096,18 +1160,21 @@ export class YoutubeService {
     const controller = new AbortController();
     this.activeControllers.set(id, controller);
     let accountId = "";
+    let approvalStamp: Date | null = null;
     try {
       const started = await this.prisma.youTubeUpload.updateMany({
-        where: { id, status: "AWAITING_APPROVAL" },
+        where: { id, status: "AWAITING_APPROVAL", approvedAt: { not: null } },
         data: { status: "UPLOADING", progress: 0, errorMessage: null },
       });
       if (started.count === 0) {
         return;
       }
       const row = await this.prisma.youTubeUpload.findUnique({ where: { id } });
-      if (!row) {
+      if (!row || row.status !== "UPLOADING" || !row.approvedAt) {
         return;
       }
+      approvalStamp = row.approvedAt;
+      const approvedAt = approvalStamp;
       accountId = row.accountId;
       await this.emitUploadSnapshot(id);
 
@@ -1153,16 +1220,23 @@ export class YoutubeService {
           privacyStatus: row.privacyStatus,
           publishAt: row.publishAt ? row.publishAt.toISOString() : null,
         };
-        const sessionUri = await this.withAccessToken(row.accountId, (accessToken) =>
-          this.client.createResumableUpload({
-            accessToken,
-            metadata,
-            totalBytes,
-            contentType: "video/mp4",
-          }),
+        const sessionUri = await this.withTransientRetry(
+          "Starting the resumable upload",
+          controller,
+          () =>
+            this.withAccessToken(row.accountId, (accessToken) =>
+              this.client.createResumableUpload({
+                accessToken,
+                metadata,
+                totalBytes,
+                contentType: "video/mp4",
+                signal: controller.signal,
+              }),
+            ),
         );
         await this.persistAndEmit({
           id: row.id,
+          approvedAt,
           status: "UPLOADING",
           progress: 0,
           youtubeVideoId,
@@ -1229,6 +1303,7 @@ export class YoutubeService {
                   progress = 90;
                   await this.persistAndEmit({
                     id: row.id,
+                    approvedAt,
                     status: "UPLOADING",
                     progress,
                     youtubeVideoId,
@@ -1241,6 +1316,7 @@ export class YoutubeService {
                 progress = Math.max(progress, Math.min(90, Math.round((offset / totalBytes) * 90)));
                 await this.persistAndEmit({
                   id: row.id,
+                  approvedAt,
                   status: "UPLOADING",
                   progress,
                   youtubeVideoId,
@@ -1270,6 +1346,7 @@ export class YoutubeService {
               progress = 90;
               await this.persistAndEmit({
                 id: row.id,
+                approvedAt,
                 status: "UPLOADING",
                 progress,
                 youtubeVideoId,
@@ -1282,6 +1359,7 @@ export class YoutubeService {
             progress = Math.max(progress, Math.min(90, Math.round((offset / totalBytes) * 90)));
             await this.persistAndEmit({
               id: row.id,
+              approvedAt,
               status: "UPLOADING",
               progress,
               youtubeVideoId,
@@ -1299,6 +1377,7 @@ export class YoutubeService {
         progress = Math.max(row.progress, 90);
         await this.persistAndEmit({
           id: row.id,
+          approvedAt,
           status: "UPLOADING",
           progress,
           youtubeVideoId,
@@ -1312,6 +1391,7 @@ export class YoutubeService {
       progress = Math.max(progress, 92);
       await this.persistAndEmit({
         id: row.id,
+        approvedAt,
         status: "PROCESSING",
         progress,
         youtubeVideoId: videoId,
@@ -1322,15 +1402,35 @@ export class YoutubeService {
       if (row.thumbnailId) {
         const thumbnail = await this.prisma.thumbnail.findUnique({
           where: { id: row.thumbnailId },
-          select: { id: true, projectId: true, exportPath: true, exportFormat: true },
+          select: {
+            id: true,
+            projectId: true,
+            exportPath: true,
+            exportFormat: true,
+            exportChecksum: true,
+          },
         });
         if (!thumbnail) {
           throw new UploadStageError(
             "The selected thumbnail was deleted before it could be uploaded.",
           );
         }
-        const thumbFile = await this.resolveThumbnailFile(thumbnail);
+        let thumbFile: Awaited<ReturnType<YoutubeService["resolveThumbnailFile"]>>;
+        try {
+          thumbFile = await this.resolveThumbnailFile(thumbnail);
+        } catch (error) {
+          if (error instanceof BadRequestException) {
+            throw new UploadStageError(error.message);
+          }
+          throw error;
+        }
         const thumbBytes = await this.readWholeFile(thumbFile.path, YOUTUBE_THUMBNAIL_MAX_BYTES);
+        const uploadedChecksum = createHash("sha256").update(thumbBytes).digest("hex");
+        if (uploadedChecksum !== thumbFile.checksum) {
+          throw new UploadStageError(
+            "Thumbnail export file changed before upload and no longer matches its stored checksum. Export the thumbnail again and retry the upload.",
+          );
+        }
         await this.withTransientRetry("Setting the thumbnail", controller, () =>
           this.withAccessToken(row.accountId, (accessToken) =>
             this.client.setThumbnail({
@@ -1344,6 +1444,7 @@ export class YoutubeService {
         progress = 95;
         await this.persistAndEmit({
           id: row.id,
+          approvedAt,
           status: "PROCESSING",
           progress,
           youtubeVideoId: videoId,
@@ -1362,6 +1463,7 @@ export class YoutubeService {
         progress = 98;
         await this.persistAndEmit({
           id: row.id,
+          approvedAt,
           status: "PROCESSING",
           progress,
           youtubeVideoId: videoId,
@@ -1372,7 +1474,7 @@ export class YoutubeService {
 
       const finalStatus = row.publishAt ? "SCHEDULED" : "PUBLISHED";
       const finalized = await this.prisma.youTubeUpload.updateMany({
-        where: { id, status: "PROCESSING" },
+        where: { id, status: "PROCESSING", approvedAt },
         data: {
           status: finalStatus,
           progress: 100,
@@ -1389,38 +1491,54 @@ export class YoutubeService {
       if (error instanceof GoogleCancelledError || controller.signal.aborted) {
         // Cancel/disconnect paths already persisted CANCELLED; make sure the
         // record cannot stay UPLOADING if the abort raced with a transition.
-        await this.prisma.youTubeUpload
-          .updateMany({
-            where: { id, status: { in: ["AWAITING_APPROVAL", "UPLOADING", "PROCESSING"] } },
-            data: { status: "CANCELLED", errorMessage: "Cancelled before completion" },
-          })
-          .catch(() => undefined);
-        await this.emitUploadSnapshot(id).catch(() => undefined);
+        if (approvalStamp) {
+          const updated = await this.prisma.youTubeUpload
+            .updateMany({
+              where: {
+                id,
+                status: { in: [...ACTIVE_UPLOAD_STATUSES] },
+                approvedAt: approvalStamp,
+              },
+              data: { status: "CANCELLED", errorMessage: "Cancelled before completion" },
+            })
+            .catch(() => ({ count: 0 }));
+          if (updated.count > 0) {
+            await this.emitUploadSnapshot(id).catch(() => undefined);
+          }
+        }
       } else if (error instanceof ReauthRequiredError || error instanceof TokenCryptoError) {
         const message =
           error instanceof ReauthRequiredError
             ? error.message
             : `${error.message} Reconnect the channel and approve the upload again.`;
-        if (accountId) {
-          await this.prisma.youTubeAccount
+        if (approvalStamp) {
+          const updated = await this.prisma.youTubeUpload
             .updateMany({
-              where: { id: accountId, status: { not: "REVOKED" } },
-              data: { status: "REAUTH_REQUIRED" },
+              where: {
+                id,
+                status: { in: [...ACTIVE_UPLOAD_STATUSES] },
+                approvedAt: approvalStamp,
+              },
+              data: {
+                status: "DRAFT",
+                approvedAt: null,
+                errorMessage: message.slice(0, 500),
+              },
             })
-            .catch(() => undefined);
+            .catch(() => ({ count: 0 }));
+          if (updated.count > 0) {
+            if (accountId) {
+              await this.prisma.youTubeAccount
+                .updateMany({
+                  where: { id: accountId, status: { not: "REVOKED" } },
+                  data: { status: "REAUTH_REQUIRED" },
+                })
+                .catch(() => undefined);
+            }
+            await this.emitUploadSnapshot(id).catch(() => undefined);
+            this.logger.warn(`Upload ${id} paused as draft; account ${accountId} requires reauth`);
+          }
         }
-        await this.prisma.youTubeUpload
-          .updateMany({
-            where: { id, status: { in: ["AWAITING_APPROVAL", "UPLOADING", "PROCESSING"] } },
-            data: {
-              status: "DRAFT",
-              approvedAt: null,
-              errorMessage: message.slice(0, 500),
-            },
-          })
-          .catch(() => undefined);
-        await this.emitUploadSnapshot(id).catch(() => undefined);
-        this.logger.warn(`Upload ${id} paused as draft; account ${accountId} requires reauth`);
       } else {
         const rawMessage =
           error instanceof UploadStageError
@@ -1429,18 +1547,24 @@ export class YoutubeService {
               ? error.safeMessage
               : error instanceof GoogleNetworkError
                 ? error.message
-                : error instanceof Error
-                  ? error.message
-                  : "Upload failed";
+                : "Upload failed due to an unexpected server error. Retry the upload.";
         const safeMessage = rawMessage.replace(/\s+/g, " ").trim().slice(0, 500) || "Upload failed";
-        await this.prisma.youTubeUpload
-          .updateMany({
-            where: { id, status: { in: ["AWAITING_APPROVAL", "UPLOADING", "PROCESSING"] } },
-            data: { status: "FAILED", errorMessage: safeMessage },
-          })
-          .catch(() => undefined);
-        await this.emitUploadSnapshot(id).catch(() => undefined);
-        this.logger.warn(`Upload ${id} failed: ${safeMessage}`);
+        if (approvalStamp) {
+          const updated = await this.prisma.youTubeUpload
+            .updateMany({
+              where: {
+                id,
+                status: { in: [...ACTIVE_UPLOAD_STATUSES] },
+                approvedAt: approvalStamp,
+              },
+              data: { status: "FAILED", errorMessage: safeMessage },
+            })
+            .catch(() => ({ count: 0 }));
+          if (updated.count > 0) {
+            await this.emitUploadSnapshot(id).catch(() => undefined);
+            this.logger.warn(`Upload ${id} failed: ${safeMessage}`);
+          }
+        }
       }
     } finally {
       if (this.activeControllers.get(id) === controller) {
@@ -1450,7 +1574,14 @@ export class YoutubeService {
   }
 
   private async readWholeFile(filePath: string, maxBytes: number): Promise<Buffer> {
-    const info = await stat(filePath);
+    let info;
+    try {
+      info = await stat(filePath);
+    } catch {
+      throw new UploadStageError(
+        "Thumbnail export file is missing from storage. Export the thumbnail again.",
+      );
+    }
     if (!info.isFile() || info.size <= 0) {
       throw new UploadStageError("Thumbnail export file is empty or invalid.");
     }
@@ -1459,7 +1590,14 @@ export class YoutubeService {
         `Thumbnail is ${info.size} bytes; YouTube requires thumbnails of at most ${maxBytes} bytes (2 MB).`,
       );
     }
-    const handle = await open(filePath, "r");
+    let handle: FileHandle;
+    try {
+      handle = await open(filePath, "r");
+    } catch {
+      throw new UploadStageError(
+        "Thumbnail export file could not be opened. Export the thumbnail again.",
+      );
+    }
     try {
       const buffer = Buffer.alloc(info.size);
       let totalRead = 0;

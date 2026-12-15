@@ -51,6 +51,7 @@ interface UploadUpdatedEvent {
 
 interface UploadProgressEvent {
   id: string;
+  accountId: string;
   status: YouTubeUploadRecord["status"];
   progress: number;
 }
