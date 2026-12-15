@@ -79,14 +79,31 @@ export class ThumbnailAssetCache {
       if (cors) {
         image.crossOrigin = "anonymous";
       }
-      image.decoding = "async";
+      image.decoding = "sync";
+      let settled = false;
+      const complete = (value: HTMLImageElement | null) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.resolved.set(key, value);
+        resolve(value);
+      };
       image.onload = () => {
-        this.resolved.set(key, image);
-        resolve(image);
+        // `onload` can fire before the bitmap is decoded; painting an
+        // undecoded image on the first draw produces subtly different pixels
+        // than later draws, which broke reload-identical exports.
+        if (typeof image.decode === "function") {
+          image.decode().then(
+            () => complete(image),
+            () => complete(image),
+          );
+        } else {
+          complete(image);
+        }
       };
       image.onerror = () => {
-        this.resolved.set(key, null);
-        resolve(null);
+        complete(null);
       };
       image.src = src;
     });
@@ -1101,7 +1118,10 @@ export async function renderThumbnailToCanvas(
   const canvas = document.createElement("canvas");
   canvas.width = THUMBNAIL_WIDTH;
   canvas.height = THUMBNAIL_HEIGHT;
-  const ctx = canvas.getContext("2d", { alpha: false });
+  // Software rasterization keeps the first paint identical to later paints;
+  // GPU-backed canvases occasionally differed on antialiased edges, breaking
+  // reload-identical export checksums.
+  const ctx = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
   if (!ctx) {
     throw new Error("The browser could not create a 2D canvas context");
   }
