@@ -9,11 +9,16 @@ import {
 import {
   TokenCryptoError,
   decryptToken,
+  decryptWithKeyring,
   encryptToken,
+  encryptWithKeyring,
   parseTokenEncryptionKey,
+  parseTokenKeyring,
+  storedTokenKeyId,
 } from "../src/modules/youtube/token-crypto.js";
 
 const KEY = Buffer.alloc(32, 7);
+const SECOND_KEY = Buffer.alloc(32, 9);
 
 describe("YouTube token encryption", () => {
   it("parses base64, base64url and hex 32-byte keys and rejects bad keys", () => {
@@ -52,11 +57,169 @@ describe("YouTube token encryption", () => {
     const tampered = [parts[0], parts[1], parts[2], flippedCiphertext.toString("base64")].join(":");
     expect(() => decryptToken(tampered, KEY)).toThrow(/could not be decrypted/);
     expect(() => decryptToken(encrypted, Buffer.alloc(32, 9))).toThrow(TokenCryptoError);
-    expect(() => decryptToken("v2:a:b:c", KEY)).toThrow(/unsupported/);
+    expect(() => decryptToken("v2:a:b:c", KEY)).toThrow(/malformed/);
     expect(() => decryptToken("not-encrypted", KEY)).toThrow(/unsupported/);
     expect(() => decryptToken("v1:bad:bad:bad", KEY)).toThrow(/malformed/);
     expect(() => encryptToken("", KEY)).toThrow(TokenCryptoError);
     expect(() => encryptToken("value", Buffer.alloc(16))).toThrow(TokenCryptoError);
+  });
+});
+
+describe("YouTube token encryption keyring", () => {
+  it("parses legacy, pair-list and JSON keyrings and enforces active key rules", () => {
+    const legacy = parseTokenKeyring({ legacyKey: KEY.toString("base64") });
+    expect(legacy.activeKeyId).toBe("default");
+    expect([...legacy.keys.keys()]).toEqual(["default"]);
+    expect(legacy.legacyV1Key?.equals(KEY)).toBe(true);
+
+    const pairList = parseTokenKeyring({
+      keys: `k1:${KEY.toString("base64")}, k2:${SECOND_KEY.toString("hex")}`,
+      activeKeyId: "k2",
+    });
+    expect(pairList.activeKeyId).toBe("k2");
+    expect(pairList.keys.get("k1")?.equals(KEY)).toBe(true);
+    expect(pairList.keys.get("k2")?.equals(SECOND_KEY)).toBe(true);
+
+    const json = parseTokenKeyring({
+      keys: JSON.stringify({
+        "2026-a": KEY.toString("base64url"),
+        "2026-b": SECOND_KEY.toString("base64"),
+      }),
+      activeKeyId: "2026-b",
+    });
+    expect(json.activeKeyId).toBe("2026-b");
+    expect(json.keys.get("2026-a")?.equals(KEY)).toBe(true);
+
+    const withLegacy = parseTokenKeyring({
+      legacyKey: KEY.toString("base64"),
+      keys: `new:${SECOND_KEY.toString("base64")}`,
+      activeKeyId: "new",
+    });
+    expect(withLegacy.legacyV1Key?.equals(KEY)).toBe(true);
+    expect(withLegacy.keys.has("default")).toBe(true);
+
+    expect(() => parseTokenKeyring({})).toThrow(/not configured/);
+    expect(() =>
+      parseTokenKeyring({
+        keys: `a:${KEY.toString("base64")},b:${SECOND_KEY.toString("base64")}`,
+      }),
+    ).toThrow(/ACTIVE_KEY_ID/);
+    expect(() =>
+      parseTokenKeyring({
+        keys: `a:${KEY.toString("base64")}`,
+        activeKeyId: "missing",
+      }),
+    ).toThrow(/not present/);
+    expect(() =>
+      parseTokenKeyring({
+        legacyKey: KEY.toString("base64"),
+        keys: `default:${SECOND_KEY.toString("base64")}`,
+        activeKeyId: "default",
+      }),
+    ).toThrow(/conflicts/);
+    expect(() =>
+      parseTokenKeyring({
+        keys: "bad id:not-a-key",
+        activeKeyId: "bad id",
+      }),
+    ).toThrow(/invalid/);
+    expect(() =>
+      parseTokenKeyring({
+        keys: `dup:${KEY.toString("base64")},dup:${SECOND_KEY.toString("base64")}`,
+        activeKeyId: "dup",
+      }),
+    ).toThrow(/more than once/);
+    expect(() => parseTokenKeyring({ keys: "not-json-object", activeKeyId: "x" })).toThrow(
+      /keyId:key/,
+    );
+  });
+
+  it("encrypts with the active key and decrypts historical keys with the bound context", () => {
+    const keyring = parseTokenKeyring({
+      keys: `old:${KEY.toString("base64")},new:${SECOND_KEY.toString("base64")}`,
+      activeKeyId: "new",
+    });
+    const encrypted = encryptWithKeyring("refresh-secret", keyring, "youtube-token");
+    expect(encrypted.startsWith("v2:new:")).toBe(true);
+    expect(encrypted.split(":")).toHaveLength(5);
+    expect(encrypted).not.toContain("refresh-secret");
+    expect(storedTokenKeyId(encrypted)).toBe("new");
+    expect(decryptWithKeyring(encrypted, keyring, "youtube-token")).toBe("refresh-secret");
+    expect(() => decryptWithKeyring(encrypted, keyring, "youtube-upload-session")).toThrow(
+      /could not be decrypted/,
+    );
+    expect(() => decryptWithKeyring(encrypted, keyring, "other-context" as never)).toThrow(
+      /Unsupported encryption context/,
+    );
+    const session = encryptWithKeyring(
+      "https://upload.example/session",
+      keyring,
+      "youtube-upload-session",
+    );
+    expect(decryptWithKeyring(session, keyring, "youtube-upload-session")).toBe(
+      "https://upload.example/session",
+    );
+    expect(() => decryptWithKeyring(session, keyring, "youtube-token")).toThrow(
+      /could not be decrypted/,
+    );
+    expect(() => decryptToken(session, SECOND_KEY)).toThrow(/could not be decrypted/);
+
+    // The active key rotates while an older key still decrypts its ciphertext.
+    const older = encryptWithKeyring("older", { ...keyring, activeKeyId: "old" }, "youtube-token");
+    expect(storedTokenKeyId(older)).toBe("old");
+    expect(decryptWithKeyring(older, keyring, "youtube-token")).toBe("older");
+    expect(decryptToken(encrypted, SECOND_KEY)).toBe("refresh-secret");
+    expect(decryptToken(older, KEY)).toBe("older");
+  });
+
+  it("decrypts legacy v1 ciphertext with the keyring and reports missing historical keys", () => {
+    const legacyCiphertext = encryptToken("legacy-refresh-token", KEY);
+    expect(storedTokenKeyId(legacyCiphertext)).toBeNull();
+    const keyring = parseTokenKeyring({
+      legacyKey: KEY.toString("base64"),
+      keys: `new:${SECOND_KEY.toString("base64")}`,
+      activeKeyId: "new",
+    });
+    expect(decryptWithKeyring(legacyCiphertext, keyring, "youtube-token")).toBe(
+      "legacy-refresh-token",
+    );
+    expect(() => decryptWithKeyring(legacyCiphertext, keyring, "youtube-upload-session")).toThrow(
+      /only valid for YouTube token/,
+    );
+
+    const withoutLegacy = parseTokenKeyring({
+      keys: `new:${SECOND_KEY.toString("base64")}`,
+      activeKeyId: "new",
+    });
+    expect(() => decryptWithKeyring(legacyCiphertext, withoutLegacy)).toThrow(/legacy v1/);
+    expect(() => decryptWithKeyring(legacyCiphertext, withoutLegacy)).toThrow(/original/);
+
+    const encryptedWithOld = encryptWithKeyring(
+      "value",
+      parseTokenKeyring({ keys: `old:${KEY.toString("base64")}`, activeKeyId: "old" }),
+    );
+    expect(() => decryptWithKeyring(encryptedWithOld, withoutLegacy)).toThrow(
+      /encrypted with key "old", which is not configured/,
+    );
+    expect(() => decryptWithKeyring(encryptedWithOld, withoutLegacy)).toThrow(
+      /Add the historical key/,
+    );
+    const wrongKey = parseTokenKeyring({
+      keys: `old:${SECOND_KEY.toString("base64")}`,
+      activeKeyId: "old",
+    });
+    expect(() => decryptWithKeyring(encryptedWithOld, wrongKey)).toThrow(
+      /could not be decrypted with key "old"/,
+    );
+    expect(() => decryptWithKeyring("v2:old:bad:bad", keyring)).toThrow(/malformed/);
+    expect(() => decryptWithKeyring("v2:bad id:a:b:c", keyring)).toThrow(
+      /invalid encryption key id/,
+    );
+    expect(() => decryptWithKeyring("v3:a:b", keyring)).toThrow(/unsupported/);
+    expect(() => encryptWithKeyring("", keyring)).toThrow(TokenCryptoError);
+    expect(() => encryptWithKeyring("value", { ...keyring, activeKeyId: "missing" })).toThrow(
+      /not available/,
+    );
   });
 });
 

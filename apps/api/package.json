@@ -10,7 +10,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate deploy",
-    "db:seed": "tsx prisma/seed.ts"
+    "db:seed": "tsx prisma/seed.ts",
+    "youtube:rotate-tokens": "tsx scripts/rotate-youtube-tokens.ts"
   },
   "dependencies": {
     "@marble-studio/shared-types": "workspace:*",

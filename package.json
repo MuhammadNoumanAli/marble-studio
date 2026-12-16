@@ -22,6 +22,7 @@
     "db:generate": "pnpm --filter @marble-studio/api db:generate",
     "db:migrate": "pnpm --filter @marble-studio/api db:migrate",
     "db:seed": "pnpm --filter @marble-studio/api db:seed",
+    "youtube:rotate-tokens": "pnpm --filter @marble-studio/api youtube:rotate-tokens",
     "gen:countries": "tsx scripts/gen-countries.ts",
     "gen:flags": "tsx scripts/gen-flags.ts",
     "gen:audio": "tsx scripts/gen-audio.ts",

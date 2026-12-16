@@ -22,6 +22,9 @@ const EnvSchema = z.object({
   FFMPEG_ENCODER: z.enum(["auto", "qsv", "mf", "libx264"]).default("auto"),
   WORKER_API_TOKEN: z.string().optional(),
   TOKEN_ENCRYPTION_KEY: z.string().optional(),
+  /** Versioned keyring for token/session encryption and rotation (Priority C). */
+  TOKEN_ENCRYPTION_KEYS: optionalTrimmed,
+  TOKEN_ENCRYPTION_ACTIVE_KEY_ID: optionalTrimmed,
   /** Free-space guard applied before a render job is queued (docs/08 §8.15). */
   RENDER_MIN_FREE_GB: z.coerce.number().nonnegative().max(100_000).default(8),
   RENDER_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
