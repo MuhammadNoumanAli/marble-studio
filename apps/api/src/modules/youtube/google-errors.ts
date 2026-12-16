@@ -181,6 +181,31 @@ export class GoogleNetworkError extends Error {
   }
 }
 
+/**
+ * Raised when YouTube accepted/completed an upload request but the response
+ * did not carry a reliable video id. The video may exist remotely, so callers
+ * must not blindly re-upload; the upload is routed to manual reconciliation.
+ */
+export class GoogleCompletionError extends Error {
+  constructor(
+    message = "YouTube completed the upload without returning a video id. Check YouTube Studio before retrying.",
+  ) {
+    super(message);
+    this.name = "GoogleCompletionError";
+  }
+}
+
+/**
+ * Raised when a resumable upload protocol response is malformed or internally
+ * inconsistent (for example an offset past the declared file size).
+ */
+export class GoogleProtocolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GoogleProtocolError";
+  }
+}
+
 /** Raised when a caller cancelled the upload (user cancel or account disconnect). */
 export class GoogleCancelledError extends Error {
   constructor() {

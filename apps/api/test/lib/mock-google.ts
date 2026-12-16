@@ -26,6 +26,8 @@ export interface MockGoogleConfig {
   failChunkOnceAt: number | null;
   /** Respond 308 without Range and without storing bytes for one chunk request. */
   returnNoRangeOnce: boolean;
+  /** Respond 308 with a malformed Range header once without storing bytes. */
+  malformedRangeOnce: boolean;
   /** Respond 429 rateLimitExceeded once for a chunk PUT without storing bytes. */
   rateLimitOnce: boolean;
   /** Delete the upload session once it has stored this many chunks. */
@@ -35,6 +37,10 @@ export interface MockGoogleConfig {
   /** Return an invalid resumable session Location header once. */
   invalidSessionLocationOnce: boolean;
   uploadDelayMs: number;
+  /** Delay after storing/completing a chunk before the response is written. */
+  completeResponseDelayMs: number;
+  /** Fault the next resumable upload status query once without mutating the session. */
+  statusQueryFailureOnce: "server" | "notFound" | "malformedRange" | "completionNoId" | null;
   thumbnailFailure: "quota" | "serverOnce" | "forbidden" | null;
   playlistFailure: "notFoundOnce" | "quota" | null;
   revokeFailure: boolean;
@@ -104,6 +110,7 @@ export interface MockGoogleServer {
   state: MockGoogleState;
   reset(): void;
   revokeAllTokens(): void;
+  expireAllSessions(): void;
   close(): Promise<void>;
 }
 
@@ -147,11 +154,14 @@ export function defaultMockGoogleConfig(): MockGoogleConfig {
     failChunkOnce: null,
     failChunkOnceAt: null,
     returnNoRangeOnce: false,
+    malformedRangeOnce: false,
     rateLimitOnce: false,
     expireSessionAfterChunks: null,
     initFailureOnce: null,
     invalidSessionLocationOnce: false,
     uploadDelayMs: 0,
+    completeResponseDelayMs: 0,
+    statusQueryFailureOnce: null,
     thumbnailFailure: null,
     playlistFailure: null,
     revokeFailure: false,
@@ -278,11 +288,14 @@ export async function startMockGoogle(options?: {
     config.failChunkOnce = null;
     config.failChunkOnceAt = null;
     config.returnNoRangeOnce = false;
+    config.malformedRangeOnce = false;
     config.rateLimitOnce = false;
     config.expireSessionAfterChunks = null;
     config.initFailureOnce = null;
     config.invalidSessionLocationOnce = false;
     config.uploadDelayMs = 0;
+    config.completeResponseDelayMs = 0;
+    config.statusQueryFailureOnce = null;
     config.thumbnailFailure = null;
     config.playlistFailure = null;
     config.revokeFailure = false;
@@ -296,6 +309,10 @@ export async function startMockGoogle(options?: {
     for (const key of refreshTokens.keys()) {
       refreshTokens.set(key, { revoked: true });
     }
+  }
+
+  function expireAllSessions(): void {
+    sessions.clear();
   }
 
   function authorize(req: IncomingMessage, res: ServerResponse, url: URL): void {
@@ -661,6 +678,24 @@ export async function startMockGoogle(options?: {
       const statusMatch = /^bytes \*\/(\d+)$/.exec(contentRange);
       if (statusMatch) {
         state.statusQueries += 1;
+        if (config.statusQueryFailureOnce) {
+          const failure = config.statusQueryFailureOnce;
+          config.statusQueryFailureOnce = null;
+          if (failure === "server") {
+            sendJson(res, 503, googleErrorPayload(503, "Backend unavailable", "backendError"));
+            return;
+          }
+          if (failure === "notFound") {
+            sendJson(res, 404, googleErrorPayload(404, "Upload session not found", "notFound"));
+            return;
+          }
+          if (failure === "malformedRange") {
+            sendEmpty(res, 308, { Range: "bytes=invalid" });
+            return;
+          }
+          sendJson(res, 200, {});
+          return;
+        }
         if (session.completed && session.videoId) {
           sendJson(res, 200, { id: session.videoId, snippet: session.metadata.snippet ?? {} });
           return;
@@ -707,6 +742,11 @@ export async function startMockGoogle(options?: {
         // Google omitted the Range header.
         config.returnNoRangeOnce = false;
         sendEmpty(res, 308);
+        return;
+      }
+      if (config.malformedRangeOnce) {
+        config.malformedRangeOnce = false;
+        sendEmpty(res, 308, { Range: "bytes=not-a-range" });
         return;
       }
       if (config.rateLimitOnce) {
@@ -766,6 +806,12 @@ export async function startMockGoogle(options?: {
           checksum: sha256Hex(session.data),
           contentType: session.contentType,
         });
+        if (config.completeResponseDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, config.completeResponseDelayMs));
+          if (res.destroyed || req.socket.destroyed) {
+            return;
+          }
+        }
         sendJson(res, 200, {
           id: videoId,
           snippet: session.metadata.snippet ?? {},
@@ -996,6 +1042,7 @@ export async function startMockGoogle(options?: {
     },
     reset,
     revokeAllTokens,
+    expireAllSessions,
     async close(): Promise<void> {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));

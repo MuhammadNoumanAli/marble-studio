@@ -59,6 +59,7 @@ describe("Phase 10 database migrations", () => {
           "20261214150000_phase8_render_options",
           "20261215100000_phase9_thumbnail_studio",
           "20261215120000_phase10_youtube_uploads",
+          "20261216090000_phase10_1_upload_recovery",
         ]);
         for (const row of migrations) {
           expect(row.finished_at, `${row.migration_name} was not finished`).toBeTruthy();
@@ -82,6 +83,19 @@ describe("Phase 10 database migrations", () => {
           'PRAGMA table_info("YouTubeUpload")',
         );
         expect(uploadColumns.map((row) => row.name)).toContain("thumbnailId");
+        expect(uploadColumns.map((row) => row.name)).toEqual(
+          expect.arrayContaining([
+            "sessionUriEnc",
+            "sessionApprovedAt",
+            "sessionAccountId",
+            "sessionChecksum",
+            "sessionTotalBytes",
+            "sessionConfirmedOffset",
+            "sessionLastRequestEnd",
+            "thumbnailAppliedChecksum",
+            "playlistAppliedId",
+          ]),
+        );
         const indexes = await client.$queryRawUnsafe<Array<{ name: string }>>(
           'PRAGMA index_list("YouTubeUpload")',
         );
@@ -231,4 +245,125 @@ describe("Phase 10 database migrations", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("upgrades an existing Phase 10 database without losing rows or legacy ciphertext", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "marble-migration-phase10-upgrade-"));
+    const dbPath = path.join(tempDir, "phase10.db");
+    const env = { ...process.env, DATABASE_URL: sqliteUrl(dbPath) };
+    const phase10_1 = "20261216090000_phase10_1_upload_recovery";
+    try {
+      const migrationNames = readdirSync(migrationsRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort();
+      expect(migrationNames).toContain(phase10_1);
+      const previousMigrations = migrationNames.filter((name) => name < phase10_1);
+      const beforePhase10_1 = previousMigrations
+        .map((name) => readFileSync(path.join(migrationsRoot, name, "migration.sql"), "utf8"))
+        .join("\n");
+      const preHardeningPath = path.join(tempDir, "pre-phase10-1.sql");
+      writeFileSync(preHardeningPath, beforePhase10_1, "utf8");
+      prisma(["db", "execute", "--file", preHardeningPath], env);
+      for (const name of previousMigrations) {
+        prisma(["migrate", "resolve", "--applied", name], env);
+      }
+
+      await withClient(dbPath, async (client) => {
+        await client.$executeRawUnsafe(
+          'INSERT INTO "YouTubeAccount" ("id", "channelId", "channelTitle", "accessTokenEnc", "refreshTokenEnc", "tokenExpiresAt", "scopes", "status", "updatedAt") VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, CURRENT_TIMESTAMP)',
+          "a-phase10",
+          "UCphase10",
+          "Phase 10 Channel",
+          "v1:legacy-access-iv:tag:cipher",
+          "v1:legacy-refresh-iv:tag:cipher",
+          "https://www.googleapis.com/auth/youtube",
+          "CONNECTED",
+        );
+        await client.$executeRawUnsafe(
+          'INSERT INTO "YouTubeUpload" ("id", "accountId", "status", "title", "description", "tagsJson", "categoryId", "privacyStatus", "progress", "approvedAt", "updatedAt") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)',
+          "u-phase10-active",
+          "a-phase10",
+          "UPLOADING",
+          "Interrupted Phase 10 upload",
+          "phase10 description",
+          '["legacy"]',
+          "24",
+          "unlisted",
+          45,
+        );
+        await client.$executeRawUnsafe(
+          'INSERT INTO "YouTubeUpload" ("id", "accountId", "status", "title", "youtubeVideoId", "updatedAt") VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
+          "u-phase10-published",
+          "a-phase10",
+          "PUBLISHED",
+          "Published Phase 10 upload",
+          "legacyVideo123",
+        );
+      });
+
+      prisma(["migrate", "deploy"], env);
+
+      await withClient(dbPath, async (client) => {
+        const accounts = await client.$queryRawUnsafe<
+          Array<{
+            id: string;
+            accessTokenEnc: string;
+            refreshTokenEnc: string;
+            status: string;
+          }>
+        >(
+          'SELECT "id", "accessTokenEnc", "refreshTokenEnc", "status" FROM "YouTubeAccount" WHERE "id" = ?',
+          "a-phase10",
+        );
+        expect(accounts).toEqual([
+          {
+            id: "a-phase10",
+            accessTokenEnc: "v1:legacy-access-iv:tag:cipher",
+            refreshTokenEnc: "v1:legacy-refresh-iv:tag:cipher",
+            status: "CONNECTED",
+          },
+        ]);
+        const uploads = await client.$queryRawUnsafe<Array<Record<string, unknown>>>(
+          'SELECT "id", "status", "title", "description", "tagsJson", "privacyStatus", "progress", "youtubeVideoId", "sessionUriEnc", "sessionApprovedAt", "sessionAccountId", "sessionChecksum", "sessionTotalBytes", "sessionConfirmedOffset", "sessionLastRequestEnd", "thumbnailAppliedChecksum", "playlistAppliedId" FROM "YouTubeUpload" ORDER BY "id"',
+        );
+        expect(uploads).toHaveLength(2);
+        const active = uploads.find((row) => row.id === "u-phase10-active");
+        expect(active).toMatchObject({
+          status: "UPLOADING",
+          title: "Interrupted Phase 10 upload",
+          description: "phase10 description",
+          tagsJson: '["legacy"]',
+          privacyStatus: "unlisted",
+          youtubeVideoId: null,
+          sessionUriEnc: null,
+          sessionApprovedAt: null,
+          sessionAccountId: null,
+          sessionChecksum: null,
+          sessionTotalBytes: null,
+          sessionConfirmedOffset: null,
+          sessionLastRequestEnd: null,
+          thumbnailAppliedChecksum: null,
+          playlistAppliedId: null,
+        });
+        expect(Number(active?.progress)).toBe(45);
+        const published = uploads.find((row) => row.id === "u-phase10-published");
+        expect(published).toMatchObject({
+          status: "PUBLISHED",
+          title: "Published Phase 10 upload",
+          youtubeVideoId: "legacyVideo123",
+          sessionUriEnc: null,
+        });
+        const migrations = await client.$queryRawUnsafe<
+          Array<{ migration_name: string; finished_at: string | Date | null }>
+        >(
+          'SELECT migration_name, finished_at FROM "_prisma_migrations" WHERE migration_name = ?',
+          phase10_1,
+        );
+        expect(migrations).toHaveLength(1);
+        expect(migrations[0]?.finished_at).toBeTruthy();
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 90_000);
 });

@@ -4,6 +4,7 @@ import {
   YOUTUBE_MAX_TAGS,
   YOUTUBE_THUMBNAIL_MAX_BYTES,
   YoutubeUploadCreateSchema,
+  YoutubeUploadReconcileSchema,
   YoutubeUploadUpdateSchema,
   isActiveYoutubeUploadStatus,
 } from "./youtube.js";
@@ -146,5 +147,19 @@ describe("youtube upload schemas", () => {
     expect(isActiveYoutubeUploadStatus("DRAFT")).toBe(false);
     expect(isActiveYoutubeUploadStatus("PUBLISHED")).toBe(false);
     expect(isActiveYoutubeUploadStatus("FAILED")).toBe(false);
+    expect(isActiveYoutubeUploadStatus("RECONCILIATION_REQUIRED")).toBe(false);
+  });
+
+  it("requires explicit confirmation before a reconciliation-pending upload can be retried", () => {
+    expect(YoutubeUploadReconcileSchema.parse({ confirmNoVideoCreated: true })).toEqual({
+      confirmNoVideoCreated: true,
+    });
+    expect(YoutubeUploadReconcileSchema.safeParse({ confirmNoVideoCreated: false }).success).toBe(
+      false,
+    );
+    expect(YoutubeUploadReconcileSchema.safeParse({}).success).toBe(false);
+    expect(
+      YoutubeUploadReconcileSchema.safeParse({ confirmNoVideoCreated: true, extra: 1 }).success,
+    ).toBe(false);
   });
 });

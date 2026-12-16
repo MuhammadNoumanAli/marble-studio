@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConfigService } from "@nestjs/config";
 import { GoogleYoutubeClient } from "../src/modules/youtube/google-youtube.client.js";
-import { GoogleApiError, GoogleNetworkError } from "../src/modules/youtube/google-errors.js";
+import {
+  GoogleApiError,
+  GoogleCompletionError,
+  GoogleNetworkError,
+  GoogleProtocolError,
+} from "../src/modules/youtube/google-errors.js";
 
 const VALUES: Record<string, string | number> = {
   GOOGLE_CLIENT_ID: "test-client-id",
@@ -127,6 +132,52 @@ describe("GoogleYoutubeClient resumable protocol handling", () => {
         contentType: "video/mp4",
       }),
     ).rejects.toThrow(/did not return a resumable upload session URL/);
+  });
+
+  it("rejects malformed Range headers, out-of-bounds offsets and missing completion ids", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient();
+    const sessionUri = "https://upload.example.test/session/1";
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 308, headers: { Range: "bytes=not-a-range" } }),
+    );
+    const malformed = await client
+      .uploadChunk({
+        accessToken: "access-token",
+        sessionUri,
+        chunk: Buffer.alloc(100),
+        start: 0,
+        totalBytes: 200,
+      })
+      .catch((caught: unknown) => caught);
+    expect(malformed).toBeInstanceOf(GoogleProtocolError);
+    expect((malformed as Error).message).toMatch(/malformed resumable upload Range/i);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 308, headers: { Range: "bytes=0-200" } }),
+    );
+    const beyondEnd = await client
+      .queryUploadStatus({ accessToken: "access-token", sessionUri, totalBytes: 200 })
+      .catch((caught: unknown) => caught);
+    expect(beyondEnd).toBeInstanceOf(GoogleProtocolError);
+    expect((beyondEnd as Error).message).toMatch(/beyond the end/i);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 308, headers: { Range: "bytes=0-99999999999999999999999" } }),
+    );
+    const badOffset = await client
+      .queryUploadStatus({ accessToken: "access-token", sessionUri, totalBytes: 200000 })
+      .catch((caught: unknown) => caught);
+    expect(badOffset instanceof GoogleProtocolError || badOffset instanceof RangeError).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(new Response("{}", { status: 200 }));
+    const noId = await client
+      .queryUploadStatus({ accessToken: "access-token", sessionUri, totalBytes: 200 })
+      .catch((caught: unknown) => caught);
+    expect(noId).toBeInstanceOf(GoogleCompletionError);
+    expect((noId as Error).message).toMatch(/without returning a video id/);
   });
 
   it("normalizes relative Location headers and reports malformed completion responses", async () => {

@@ -1,6 +1,12 @@
 import { Injectable } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import { GoogleApiError, GoogleCancelledError, GoogleNetworkError } from "./google-errors.js";
+import {
+  GoogleApiError,
+  GoogleCancelledError,
+  GoogleCompletionError,
+  GoogleNetworkError,
+  GoogleProtocolError,
+} from "./google-errors.js";
 
 export const YOUTUBE_OAUTH_SCOPES = [
   "https://www.googleapis.com/auth/youtube.upload",
@@ -306,7 +312,7 @@ export class GoogleYoutubeClient {
     // A 308 without a Range header means zero bytes of this request were
     // committed, so the next attempt must resume from the request's start,
     // not after its end (which would silently skip uncommitted bytes).
-    return this.parseChunkResponse(response, input.start);
+    return this.parseChunkResponse(response, input.start, input.totalBytes);
   }
 
   async queryUploadStatus(input: {
@@ -314,6 +320,7 @@ export class GoogleYoutubeClient {
     sessionUri: string;
     totalBytes: number;
     signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<ChunkUploadResult> {
     const response = await this.request(
       input.sessionUri,
@@ -326,8 +333,9 @@ export class GoogleYoutubeClient {
         },
       },
       input.signal,
+      input.timeoutMs,
     );
-    return this.parseChunkResponse(response, 0);
+    return this.parseChunkResponse(response, 0, input.totalBytes);
   }
 
   async setThumbnail(input: {
@@ -380,15 +388,28 @@ export class GoogleYoutubeClient {
   private async parseChunkResponse(
     response: Response,
     fallbackNextOffset: number,
+    totalBytes?: number,
   ): Promise<ChunkUploadResult> {
     if (response.status === 308) {
       const range = response.headers.get("range");
       await response.arrayBuffer().catch(() => undefined);
       if (range) {
         const match = /^bytes=0-(\d+)$/i.exec(range.trim());
-        if (match?.[1]) {
-          return { done: false, nextOffset: Number(match[1]) + 1 };
+        if (!match?.[1]) {
+          throw new GoogleProtocolError(
+            "YouTube returned a malformed resumable upload Range header.",
+          );
         }
+        const nextOffset = Number(match[1]) + 1;
+        if (!Number.isSafeInteger(nextOffset) || nextOffset < 0) {
+          throw new GoogleProtocolError("YouTube returned an invalid resumable upload offset.");
+        }
+        if (totalBytes !== undefined && nextOffset > totalBytes) {
+          throw new GoogleProtocolError(
+            "YouTube reported a committed offset beyond the end of the file.",
+          );
+        }
+        return { done: false, nextOffset };
       }
       return { done: false, nextOffset: fallbackNextOffset };
     }
@@ -404,7 +425,9 @@ export class GoogleYoutubeClient {
         // Handled below.
       }
       if (!videoId) {
-        throw new GoogleNetworkError("YouTube completed the upload without returning a video id.");
+        throw new GoogleCompletionError(
+          "YouTube completed the upload without returning a video id.",
+        );
       }
       return { done: true, videoId };
     }

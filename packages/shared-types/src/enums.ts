@@ -73,6 +73,7 @@ export const YouTubeUploadStatus = {
   SCHEDULED: "SCHEDULED",
   FAILED: "FAILED",
   CANCELLED: "CANCELLED",
+  RECONCILIATION_REQUIRED: "RECONCILIATION_REQUIRED",
 } as const;
 export type YouTubeUploadStatus = (typeof YouTubeUploadStatus)[keyof typeof YouTubeUploadStatus];
 

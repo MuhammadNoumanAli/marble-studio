@@ -27,6 +27,7 @@ export const YOUTUBE_UPLOAD_STATUSES = [
   "SCHEDULED",
   "FAILED",
   "CANCELLED",
+  "RECONCILIATION_REQUIRED",
 ] as const;
 export const YoutubeUploadStatusSchema = z.enum(YOUTUBE_UPLOAD_STATUSES);
 export type YoutubeUploadStatus = z.output<typeof YoutubeUploadStatusSchema>;
@@ -189,3 +190,14 @@ export const YoutubeUploadUpdateSchema = z
   });
 
 export type YoutubeUploadUpdate = z.output<typeof YoutubeUploadUpdateSchema>;
+
+/** Explicit manual confirmation required before a reconciliation-pending upload can be retried. */
+export const YoutubeUploadReconcileSchema = z
+  .object({
+    confirmNoVideoCreated: z.literal(true, {
+      error: "Confirm that you checked YouTube Studio before retrying this upload",
+    }),
+  })
+  .strict();
+
+export type YoutubeUploadReconcile = z.output<typeof YoutubeUploadReconcileSchema>;

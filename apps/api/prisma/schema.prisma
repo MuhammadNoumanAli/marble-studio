@@ -305,7 +305,7 @@ model YouTubeUpload {
   thumbnailId    String?
   accountId      String
   youtubeVideoId String?
-  status         String    @default("DRAFT") // DRAFT | AWAITING_APPROVAL | UPLOADING | PROCESSING | PUBLISHED | SCHEDULED | FAILED | CANCELLED
+  status         String    @default("DRAFT") // DRAFT | AWAITING_APPROVAL | UPLOADING | PROCESSING | PUBLISHED | SCHEDULED | FAILED | CANCELLED | RECONCILIATION_REQUIRED
   title          String
   description    String    @default("")
   tagsJson       String    @default("[]")
@@ -317,6 +317,19 @@ model YouTubeUpload {
   errorMessage   String?
   approvedAt     DateTime?
   uploadedAt     DateTime?
+  // Phase 10.1 resumable upload recovery state. The session URI is encrypted
+  // with the keyring using the "youtube-upload-session" AAD context and is
+  // bound to the approval run, account and source export checksum.
+  sessionUriEnc            String?
+  sessionApprovedAt        DateTime?
+  sessionAccountId         String?
+  sessionChecksum          String?
+  sessionTotalBytes        Int?
+  sessionConfirmedOffset   Int?
+  sessionLastRequestEnd    Int?
+  // Stage markers let retries after the video exists skip completed stages.
+  thumbnailAppliedChecksum String?
+  playlistAppliedId        String?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 

@@ -13,8 +13,10 @@ import {
 import {
   IdSchema,
   YoutubeUploadCreateSchema,
+  YoutubeUploadReconcileSchema,
   YoutubeUploadUpdateSchema,
   type YoutubeUploadCreate,
+  type YoutubeUploadReconcile,
   type YoutubeUploadUpdate,
 } from "@marble-studio/shared-types";
 import type { Response } from "express";
@@ -86,5 +88,14 @@ export class YoutubeController {
   @HttpCode(200)
   cancelUpload(@Param("id", new ZodValidationPipe(IdSchema)) id: string) {
     return this.youtube.cancelUpload(id);
+  }
+
+  @Post("uploads/:id/reconcile")
+  @HttpCode(200)
+  reconcileUpload(
+    @Param("id", new ZodValidationPipe(IdSchema)) id: string,
+    @Body(new ZodValidationPipe(YoutubeUploadReconcileSchema)) _body: YoutubeUploadReconcile,
+  ) {
+    return this.youtube.reconcileUpload(id);
   }
 }

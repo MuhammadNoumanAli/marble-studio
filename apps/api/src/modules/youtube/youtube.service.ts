@@ -19,7 +19,13 @@ import {
 import type { Prisma } from "../../generated/prisma/client.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { RealtimeGateway } from "../realtime/realtime.gateway.js";
-import { GoogleApiError, GoogleCancelledError, GoogleNetworkError } from "./google-errors.js";
+import {
+  GoogleApiError,
+  GoogleCancelledError,
+  GoogleCompletionError,
+  GoogleNetworkError,
+  GoogleProtocolError,
+} from "./google-errors.js";
 import {
   GoogleYoutubeClient,
   YOUTUBE_OAUTH_SCOPES,
@@ -27,16 +33,30 @@ import {
 } from "./google-youtube.client.js";
 import {
   TokenCryptoError,
-  decryptToken,
-  encryptToken,
-  parseTokenEncryptionKey,
+  decryptWithKeyring,
+  encryptWithKeyring,
+  parseTokenKeyring,
+  type TokenKeyring,
 } from "./token-crypto.js";
 
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const TOKEN_REFRESH_BUFFER_MS = 60 * 1000;
+const RECOVERY_QUERY_TIMEOUT_MS = 15_000;
+const STARTUP_QUERY_TIMEOUT_MS = 30_000;
 const ACTIVE_UPLOAD_STATUSES = ["AWAITING_APPROVAL", "UPLOADING", "PROCESSING"] as const;
+const EDITABLE_UPLOAD_STATUSES = ["DRAFT", "FAILED", "CANCELLED"] as const;
 const REAUTH_UPLOAD_MESSAGE =
   "YouTube account needs re-authorization. Reconnect the channel, then approve the upload again.";
+
+const SESSION_CLEAR = {
+  sessionUriEnc: null,
+  sessionApprovedAt: null,
+  sessionAccountId: null,
+  sessionChecksum: null,
+  sessionTotalBytes: null,
+  sessionConfirmedOffset: null,
+  sessionLastRequestEnd: null,
+} as const;
 
 const accountSelect = {
   id: true,
@@ -88,6 +108,33 @@ interface PendingOAuth {
   expiresAt: number;
 }
 
+interface SessionFields {
+  sessionApprovedAt: Date | null;
+  sessionAccountId: string | null;
+  sessionChecksum: string | null;
+  sessionTotalBytes: number | null;
+  sessionConfirmedOffset: number | null;
+  sessionLastRequestEnd: number | null;
+}
+
+interface InterruptedUploadRow extends SessionFields {
+  id: string;
+  accountId: string;
+  videoExportId: string | null;
+  youtubeVideoId: string | null;
+  status: string;
+  progress: number;
+  approvedAt: Date | null;
+  publishAt: Date | null;
+  sessionUriEnc: string | null;
+  videoExport: {
+    id: string;
+    relativePath: string;
+    checksum: string;
+    bytes: number;
+  } | null;
+}
+
 class ReauthRequiredError extends Error {
   constructor(message: string) {
     super(message);
@@ -102,12 +149,51 @@ class UploadStageError extends Error {
   }
 }
 
+class ManualReconciliationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ManualReconciliationError";
+  }
+}
+
+function normalizeChecksum(value: string | null | undefined): string {
+  return value?.trim().toLowerCase() ?? "";
+}
+
+/**
+ * Removes resumable upload session URLs from any message persisted or logged.
+ * Google occasionally echoes the request URL in error details; those URLs are
+ * bearer credentials for the upload session and must never be exposed.
+ */
+export function sanitizeUploadErrorMessage(
+  message: string,
+  knownSessionUris: readonly string[] = [],
+): string {
+  let safe = message;
+  for (const uri of knownSessionUris) {
+    if (uri) {
+      safe = safe.split(uri).join("[upload-session]");
+    }
+  }
+  safe = safe.replace(
+    /https?:\/\/[^\s"'<>]*(?:uploadType=resumable|uploadId=|\/upload\/youtube\/v3)[^\s"'<>]*/gi,
+    "[upload-session]",
+  );
+  safe = safe.replace(/\s+/g, " ").trim();
+  if (!safe) {
+    return "Upload failed";
+  }
+  return safe.slice(0, 500);
+}
+
 @Injectable()
 export class YoutubeService implements OnApplicationBootstrap {
   private readonly logger = new Logger(YoutubeService.name);
   private readonly storageRoot: string;
   private readonly webOrigin: string;
   private readonly tokenEncryptionKeyRaw: string | undefined;
+  private readonly tokenEncryptionKeysRaw: string | undefined;
+  private readonly tokenActiveKeyIdRaw: string | undefined;
   private readonly chunkBytes: number;
   private readonly retryAttempts: number;
   private readonly retryBaseMs: number;
@@ -123,6 +209,8 @@ export class YoutubeService implements OnApplicationBootstrap {
     this.storageRoot = path.resolve(config.getOrThrow<string>("STORAGE_ROOT"));
     this.webOrigin = config.getOrThrow<string>("WEB_ORIGIN").replace(/\/+$/, "");
     this.tokenEncryptionKeyRaw = config.get<string>("TOKEN_ENCRYPTION_KEY");
+    this.tokenEncryptionKeysRaw = config.get<string>("TOKEN_ENCRYPTION_KEYS");
+    this.tokenActiveKeyIdRaw = config.get<string>("TOKEN_ENCRYPTION_ACTIVE_KEY_ID");
     this.chunkBytes = config.get<number>("YOUTUBE_CHUNK_BYTES") ?? 4_194_304;
     this.retryAttempts = config.get<number>("YOUTUBE_RETRY_ATTEMPTS") ?? 3;
     this.retryBaseMs = config.get<number>("YOUTUBE_RETRY_BASE_MS") ?? 1_000;
@@ -130,24 +218,51 @@ export class YoutubeService implements OnApplicationBootstrap {
 
   /**
    * Uploads run inside the API process, so an in-flight upload cannot survive a
-   * restart. Reconcile any non-terminal records left behind into an explicit
-   * failed state instead of showing a phantom active upload forever; retrying
-   * always requires a fresh explicit approval.
+   * restart. Recover each non-terminal record from persisted resumable session
+   * state by asking YouTube what it actually received before deciding whether
+   * the session can resume, whether the video id can be recovered, or whether
+   * manual reconciliation is required. Retrying (or finishing) always requires
+   * a fresh explicit approval.
    */
   async onApplicationBootstrap(): Promise<void> {
     try {
-      const recovered = await this.prisma.youTubeUpload.updateMany({
+      const rows = await this.prisma.youTubeUpload.findMany({
         where: { status: { in: [...ACTIVE_UPLOAD_STATUSES] } },
-        data: {
-          status: "FAILED",
-          approvedAt: null,
-          errorMessage:
-            "Upload was interrupted when the API restarted before it finished. Approve the upload again to retry.",
+        select: {
+          id: true,
+          accountId: true,
+          videoExportId: true,
+          youtubeVideoId: true,
+          status: true,
+          progress: true,
+          approvedAt: true,
+          publishAt: true,
+          sessionUriEnc: true,
+          sessionApprovedAt: true,
+          sessionAccountId: true,
+          sessionChecksum: true,
+          sessionTotalBytes: true,
+          sessionConfirmedOffset: true,
+          sessionLastRequestEnd: true,
+          videoExport: {
+            select: { id: true, relativePath: true, checksum: true, bytes: true },
+          },
         },
       });
-      if (recovered.count > 0) {
+      let recovered = 0;
+      for (const row of rows) {
+        try {
+          await this.recoverInterruptedUpload(row);
+          recovered += 1;
+        } catch (error) {
+          this.logger.error(
+            `Failed to recover interrupted YouTube upload ${row.id}: ${error instanceof Error ? error.name : "unknown error"}`,
+          );
+        }
+      }
+      if (rows.length > 0) {
         this.logger.warn(
-          `Recovered ${recovered.count} interrupted YouTube upload(s) after API restart; approval is required again`,
+          `Recovered ${recovered} of ${rows.length} interrupted YouTube upload(s) after API restart; approval is required again`,
         );
       }
     } catch (error) {
@@ -157,16 +272,473 @@ export class YoutubeService implements OnApplicationBootstrap {
     }
   }
 
+  private sessionFinalAttempted(row: {
+    sessionLastRequestEnd: number | null;
+    sessionTotalBytes: number | null;
+  }): boolean {
+    if (row.sessionLastRequestEnd === null) {
+      return false;
+    }
+    if (row.sessionTotalBytes === null) {
+      return true;
+    }
+    return row.sessionLastRequestEnd >= row.sessionTotalBytes - 1;
+  }
+
+  private sessionHasTracking(row: InterruptedUploadRow): boolean {
+    return (
+      row.sessionUriEnc !== null ||
+      row.sessionApprovedAt !== null ||
+      row.sessionAccountId !== null ||
+      row.sessionChecksum !== null ||
+      row.sessionTotalBytes !== null ||
+      row.sessionConfirmedOffset !== null ||
+      row.sessionLastRequestEnd !== null
+    );
+  }
+
+  private progressForOffset(offset: number, totalBytes: number): number {
+    if (totalBytes <= 0) {
+      return 0;
+    }
+    return Math.max(0, Math.min(90, Math.round((offset / totalBytes) * 90)));
+  }
+
+  private async updateRecoveryRow(
+    row: Pick<InterruptedUploadRow, "id" | "status" | "approvedAt">,
+    data: Prisma.YouTubeUploadUpdateManyMutationInput,
+  ): Promise<boolean> {
+    const updated = await this.prisma.youTubeUpload.updateMany({
+      where: { id: row.id, status: row.status, approvedAt: row.approvedAt },
+      data,
+    });
+    if (updated.count === 0) {
+      return false;
+    }
+    await this.emitUploadSnapshot(row.id).catch(() => undefined);
+    return true;
+  }
+
+  private async markReconciliation(
+    row: Pick<InterruptedUploadRow, "id" | "status" | "approvedAt">,
+    message: string,
+  ): Promise<void> {
+    await this.updateRecoveryRow(row, {
+      status: "RECONCILIATION_REQUIRED",
+      approvedAt: null,
+      errorMessage: sanitizeUploadErrorMessage(message),
+      ...SESSION_CLEAR,
+    });
+  }
+
+  private async recoverInterruptedUpload(row: InterruptedUploadRow): Promise<void> {
+    if (row.status === "AWAITING_APPROVAL") {
+      if (row.youtubeVideoId) {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          progress: Math.max(row.progress, 90),
+          errorMessage:
+            "The API restarted before the remaining upload steps finished. The YouTube video already exists; approve the upload again to retry only the remaining steps without creating a duplicate video.",
+          ...SESSION_CLEAR,
+        });
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          errorMessage:
+            "Approval was interrupted when the API restarted before the upload started. Approve the upload again to retry.",
+        });
+      }
+      return;
+    }
+
+    if (row.status === "PROCESSING") {
+      if (row.youtubeVideoId) {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          progress: Math.max(row.progress, 90),
+          errorMessage:
+            "The API restarted while finishing the upload. The YouTube video already exists; approve the upload again to retry only the remaining steps without creating a duplicate video.",
+          ...SESSION_CLEAR,
+        });
+      } else {
+        await this.markReconciliation(
+          row,
+          "The API restarted while processing the upload and no YouTube video id was persisted. Check YouTube Studio before retrying.",
+        );
+      }
+      return;
+    }
+
+    if (row.youtubeVideoId) {
+      await this.updateRecoveryRow(row, {
+        status: "FAILED",
+        approvedAt: null,
+        progress: Math.max(row.progress, 90),
+        errorMessage:
+          "The API restarted after YouTube created the video. The video id was kept; approve the upload again to retry only the remaining steps without creating a duplicate video.",
+        ...SESSION_CLEAR,
+      });
+      return;
+    }
+
+    if (!this.sessionHasTracking(row)) {
+      await this.markReconciliation(
+        row,
+        "The API restarted during an upload created by an older version that did not persist resumable upload recovery state. Check YouTube Studio before retrying.",
+      );
+      return;
+    }
+
+    const finalAttempted = this.sessionFinalAttempted(row);
+    if (!row.sessionUriEnc) {
+      if (finalAttempted) {
+        await this.markReconciliation(
+          row,
+          "The API restarted while the final upload request was in flight and the resumable session was not persisted. Check YouTube Studio before retrying.",
+        );
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          progress: 0,
+          errorMessage:
+            "The API restarted before any video bytes were sent. Approve the upload again to retry.",
+          ...SESSION_CLEAR,
+        });
+      }
+      return;
+    }
+
+    const exportRow = row.videoExport;
+    let bindingIssue: string | null = null;
+    if (!exportRow) {
+      bindingIssue = "The source video export no longer exists.";
+    } else if (
+      !row.sessionApprovedAt ||
+      !row.approvedAt ||
+      row.sessionApprovedAt.getTime() !== row.approvedAt.getTime()
+    ) {
+      bindingIssue = "The stored upload session does not match the current approval.";
+    } else if (row.sessionAccountId !== row.accountId) {
+      bindingIssue = "The stored upload session does not match the YouTube account.";
+    } else if (
+      !row.sessionChecksum ||
+      normalizeChecksum(row.sessionChecksum) !== normalizeChecksum(exportRow.checksum)
+    ) {
+      bindingIssue = "The stored upload session does not match the source video export checksum.";
+    } else if (!row.sessionTotalBytes || row.sessionTotalBytes <= 0) {
+      bindingIssue = "The stored upload session is missing its total size.";
+    } else if (exportRow.bytes > 0 && row.sessionTotalBytes !== exportRow.bytes) {
+      bindingIssue = "The stored upload session size does not match the source video export.";
+    }
+    if (bindingIssue !== null) {
+      if (finalAttempted) {
+        await this.markReconciliation(
+          row,
+          `${bindingIssue} The API restarted while the final upload request was in flight. Check YouTube Studio before retrying.`,
+        );
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          progress: 0,
+          errorMessage: `${bindingIssue} The resumable session was discarded; approve the upload again to start a new upload.`,
+          ...SESSION_CLEAR,
+        });
+      }
+      return;
+    }
+    const totalBytes = row.sessionTotalBytes!;
+
+    let keyring: TokenKeyring;
+    try {
+      keyring = this.buildKeyring();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "Token encryption is not configured.";
+      if (finalAttempted) {
+        await this.markReconciliation(
+          row,
+          `${detail} The API restarted while the final upload request was in flight. Check YouTube Studio before retrying.`,
+        );
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          errorMessage: `${detail} The resumable upload session was kept; fix the key configuration and approve the upload again.`,
+        });
+      }
+      return;
+    }
+
+    let sessionUri: string;
+    try {
+      sessionUri = decryptWithKeyring(row.sessionUriEnc, keyring, "youtube-upload-session");
+    } catch {
+      if (finalAttempted) {
+        await this.markReconciliation(
+          row,
+          "The stored upload session could not be decrypted and the final upload request may have completed. Check YouTube Studio before retrying.",
+        );
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          errorMessage:
+            "The stored upload session could not be decrypted. Approve the upload again to start a new upload.",
+          ...SESSION_CLEAR,
+        });
+      }
+      return;
+    }
+    const knownSessionUris = [sessionUri];
+
+    try {
+      const status = await this.withAccessToken(row.accountId, (accessToken) =>
+        this.client.queryUploadStatus({
+          accessToken,
+          sessionUri,
+          totalBytes,
+          timeoutMs: RECOVERY_QUERY_TIMEOUT_MS,
+        }),
+      );
+      if (status.done) {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          progress: 90,
+          youtubeVideoId: status.videoId,
+          errorMessage:
+            "The API restarted after YouTube completed the upload. The video id was recovered from YouTube; approve the upload again to finish the remaining steps without uploading a duplicate video.",
+          ...SESSION_CLEAR,
+        });
+        return;
+      }
+      if (status.nextOffset >= totalBytes) {
+        await this.markReconciliation(
+          row,
+          "YouTube confirmed all bytes were received but did not return a video id. Check YouTube Studio before retrying.",
+        );
+        return;
+      }
+      const progress = this.progressForOffset(status.nextOffset, totalBytes);
+      const message = `Upload was interrupted when the API restarted. YouTube confirmed ${status.nextOffset} of ${totalBytes} bytes; approve the upload again to resume without creating a new video.`;
+      await this.updateRecoveryRow(row, {
+        status: "FAILED",
+        approvedAt: null,
+        progress,
+        sessionConfirmedOffset: status.nextOffset,
+        sessionLastRequestEnd: null,
+        errorMessage: sanitizeUploadErrorMessage(message, knownSessionUris),
+      });
+    } catch (error) {
+      await this.handleRecoveryQueryError(row, error, knownSessionUris, finalAttempted);
+    }
+  }
+
+  private async handleRecoveryQueryError(
+    row: InterruptedUploadRow,
+    error: unknown,
+    knownSessionUris: readonly string[],
+    finalAttempted: boolean,
+  ): Promise<void> {
+    if (error instanceof GoogleCancelledError) {
+      throw error;
+    }
+    if (error instanceof GoogleCompletionError) {
+      await this.markReconciliation(row, `${error.message} Check YouTube Studio before retrying.`);
+      return;
+    }
+    if (error instanceof GoogleProtocolError) {
+      const message = `YouTube returned an invalid resumable upload status: ${error.message}`;
+      if (finalAttempted) {
+        await this.markReconciliation(row, `${message} Check YouTube Studio before retrying.`);
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          sessionLastRequestEnd: null,
+          errorMessage: sanitizeUploadErrorMessage(
+            `${message} Approve the upload again to re-check the upload status.`,
+            knownSessionUris,
+          ),
+        });
+      }
+      return;
+    }
+    if (error instanceof ReauthRequiredError) {
+      await this.prisma.youTubeAccount
+        .updateMany({
+          where: { id: row.accountId, status: { not: "REVOKED" } },
+          data: { status: "REAUTH_REQUIRED" },
+        })
+        .catch(() => undefined);
+      if (finalAttempted) {
+        await this.markReconciliation(
+          row,
+          `${error.message} Check YouTube Studio before retrying.`,
+        );
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          errorMessage: sanitizeUploadErrorMessage(
+            `${error.message} Reconnect the channel, then approve the upload again to resume checking the upload.`,
+            knownSessionUris,
+          ),
+        });
+      }
+      return;
+    }
+    if (error instanceof TokenCryptoError) {
+      if (finalAttempted) {
+        await this.markReconciliation(
+          row,
+          `${error.message} Check YouTube Studio before retrying.`,
+        );
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          errorMessage: sanitizeUploadErrorMessage(
+            `${error.message} Fix the encryption key configuration, then approve the upload again.`,
+            knownSessionUris,
+          ),
+        });
+      }
+      return;
+    }
+    if (error instanceof GoogleApiError) {
+      if (error.requiresReauth) {
+        await this.handleRecoveryQueryError(
+          row,
+          new ReauthRequiredError(error.safeMessage),
+          knownSessionUris,
+          finalAttempted,
+        );
+        return;
+      }
+      if (error.status === 404 || error.status === 410 || error.status === 400) {
+        if (finalAttempted) {
+          await this.markReconciliation(
+            row,
+            "YouTube no longer recognizes the resumable upload session and the final upload request may have completed. Check YouTube Studio before retrying.",
+          );
+        } else {
+          await this.updateRecoveryRow(row, {
+            status: "FAILED",
+            approvedAt: null,
+            progress: 0,
+            errorMessage:
+              "The YouTube upload session expired or was not found. Approve the upload again to start a new upload.",
+            ...SESSION_CLEAR,
+          });
+        }
+        return;
+      }
+      if (error.retryable) {
+        if (finalAttempted) {
+          await this.markReconciliation(
+            row,
+            `YouTube could not be reached to confirm the resumable upload state (${error.safeMessage}). Check YouTube Studio before retrying.`,
+          );
+        } else {
+          await this.updateRecoveryRow(row, {
+            status: "FAILED",
+            approvedAt: null,
+            errorMessage: sanitizeUploadErrorMessage(
+              `YouTube could not be reached to confirm the resumable upload state: ${error.safeMessage} Approve the upload again to resume checking the upload.`,
+              knownSessionUris,
+            ),
+          });
+        }
+        return;
+      }
+      if (finalAttempted) {
+        await this.markReconciliation(
+          row,
+          `YouTube rejected the resumable upload status check (${error.safeMessage}). Check YouTube Studio before retrying.`,
+        );
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          errorMessage: sanitizeUploadErrorMessage(
+            `YouTube rejected the resumable upload status check: ${error.safeMessage}`,
+            knownSessionUris,
+          ),
+        });
+      }
+      return;
+    }
+    if (error instanceof GoogleNetworkError) {
+      if (finalAttempted) {
+        await this.markReconciliation(
+          row,
+          "YouTube could not be reached to confirm the resumable upload state. Check YouTube Studio before retrying.",
+        );
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          errorMessage: sanitizeUploadErrorMessage(
+            "YouTube could not be reached to confirm the resumable upload state. Approve the upload again to resume checking the upload.",
+            knownSessionUris,
+          ),
+        });
+      }
+      return;
+    }
+    if (error instanceof UploadStageError) {
+      if (finalAttempted) {
+        await this.markReconciliation(
+          row,
+          `${error.message} Check YouTube Studio before retrying.`,
+        );
+      } else {
+        await this.updateRecoveryRow(row, {
+          status: "FAILED",
+          approvedAt: null,
+          errorMessage: sanitizeUploadErrorMessage(error.message, knownSessionUris),
+        });
+      }
+      return;
+    }
+    if (finalAttempted) {
+      await this.markReconciliation(
+        row,
+        "The resumable upload state could not be confirmed after restart. Check YouTube Studio before retrying.",
+      );
+    } else {
+      await this.updateRecoveryRow(row, {
+        status: "FAILED",
+        approvedAt: null,
+        errorMessage:
+          "The resumable upload state could not be confirmed after restart. Approve the upload again to retry.",
+      });
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Accounts and OAuth
   // ---------------------------------------------------------------------------
 
-  private requireEncryptionKey(): Buffer {
+  private buildKeyring(): TokenKeyring {
+    return parseTokenKeyring({
+      legacyKey: this.tokenEncryptionKeyRaw,
+      keys: this.tokenEncryptionKeysRaw,
+      activeKeyId: this.tokenActiveKeyIdRaw,
+    });
+  }
+
+  private requireKeyring(): TokenKeyring {
     try {
-      return parseTokenEncryptionKey(this.tokenEncryptionKeyRaw);
+      return this.buildKeyring();
     } catch (error) {
       throw new ServiceUnavailableException(
-        error instanceof Error ? error.message : "TOKEN_ENCRYPTION_KEY is not configured.",
+        error instanceof Error ? error.message : "YouTube token encryption is not configured.",
       );
     }
   }
@@ -190,7 +762,7 @@ export class YoutubeService implements OnApplicationBootstrap {
         "YouTube OAuth is not configured. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI.",
       );
     }
-    this.requireEncryptionKey();
+    this.requireKeyring();
     const now = Date.now();
     this.prunePendingOAuth(now);
     const state = randomBytes(32).toString("base64url");
@@ -252,7 +824,7 @@ export class YoutubeService implements OnApplicationBootstrap {
       return this.webRedirect({ error: "missing_code" });
     }
     try {
-      const key = this.requireEncryptionKey();
+      const keyring = this.requireKeyring();
       const tokens = await this.client.exchangeAuthorizationCode({
         code,
         codeVerifier: pending.codeVerifier,
@@ -264,14 +836,14 @@ export class YoutubeService implements OnApplicationBootstrap {
       });
       let refreshTokenEnc: string | null = null;
       if (tokens.refreshToken) {
-        refreshTokenEnc = encryptToken(tokens.refreshToken, key);
+        refreshTokenEnc = encryptWithKeyring(tokens.refreshToken, keyring, "youtube-token");
       } else if (existing) {
         refreshTokenEnc = existing.refreshTokenEnc;
       }
       if (!refreshTokenEnc) {
         return this.webRedirect({ error: "missing_refresh_token" });
       }
-      const accessTokenEnc = encryptToken(tokens.accessToken, key);
+      const accessTokenEnc = encryptWithKeyring(tokens.accessToken, keyring, "youtube-token");
       const scopes =
         tokens.scopes.length > 0 ? tokens.scopes.join(" ") : YOUTUBE_OAUTH_SCOPES.join(" ");
       const tokenExpiresAt = new Date(Date.now() + tokens.expiresInSec * 1000);
@@ -387,17 +959,16 @@ export class YoutubeService implements OnApplicationBootstrap {
 
     let revokeTarget: string | null = null;
     try {
-      const key = parseTokenEncryptionKey(this.tokenEncryptionKeyRaw);
+      const keyring = this.buildKeyring();
       if (existing.refreshTokenEnc) {
-        revokeTarget = decryptToken(existing.refreshTokenEnc, key);
+        revokeTarget = decryptWithKeyring(existing.refreshTokenEnc, keyring, "youtube-token");
       } else if (existing.accessTokenEnc) {
-        revokeTarget = decryptToken(existing.accessTokenEnc, key);
+        revokeTarget = decryptWithKeyring(existing.accessTokenEnc, keyring, "youtube-token");
       }
-    } catch (error) {
+    } catch {
       this.logger.warn(
         `Could not decrypt tokens for account ${id} during disconnect; skipping remote revoke`,
       );
-      void error;
     }
     if (revokeTarget) {
       const revoked = await this.client.revokeToken(revokeTarget);
@@ -545,6 +1116,7 @@ export class YoutubeService implements OnApplicationBootstrap {
   private validateSchedule(
     publishAt: string | Date | null | undefined,
     privacyStatus: string,
+    options: { requireFuture?: boolean } = {},
   ): void {
     if (!publishAt) {
       return;
@@ -558,7 +1130,7 @@ export class YoutubeService implements OnApplicationBootstrap {
     if (!Number.isFinite(time)) {
       throw new BadRequestException("publishAt must be an ISO-8601 timestamp with a timezone");
     }
-    if (time <= Date.now()) {
+    if (options.requireFuture !== false && time <= Date.now()) {
       throw new BadRequestException("Scheduled publish time must be in the future");
     }
   }
@@ -653,11 +1225,75 @@ export class YoutubeService implements OnApplicationBootstrap {
     if (!existing) {
       throw new NotFoundException(`Upload ${id} was not found`);
     }
-    if (existing.status !== "DRAFT") {
+    if ((ACTIVE_UPLOAD_STATUSES as readonly string[]).includes(existing.status)) {
       throw new ConflictException(
-        "Only draft uploads can be edited. Wait for the upload to finish or cancel it first.",
+        "This upload is currently in progress and cannot be edited. Wait for it to finish or cancel it first.",
       );
     }
+    if (existing.status === "PUBLISHED" || existing.status === "SCHEDULED") {
+      throw new ConflictException("This upload has already been published and cannot be edited.");
+    }
+    if (existing.status === "RECONCILIATION_REQUIRED") {
+      throw new ConflictException(
+        "This upload requires manual reconciliation before it can be edited or retried. Check YouTube Studio first.",
+      );
+    }
+    if (!(EDITABLE_UPLOAD_STATUSES as readonly string[]).includes(existing.status)) {
+      throw new ConflictException(`Upload ${id} cannot be edited from status ${existing.status}.`);
+    }
+    const unresolvedFinalAttempt =
+      existing.sessionLastRequestEnd !== null &&
+      (existing.sessionTotalBytes === null ||
+        existing.sessionLastRequestEnd >= existing.sessionTotalBytes - 1);
+    if (unresolvedFinalAttempt) {
+      throw new ConflictException(
+        "The final upload request for this upload has not been confirmed. Approve the upload again so the API can check YouTube before editing metadata.",
+      );
+    }
+
+    const videoCreated = Boolean(existing.youtubeVideoId);
+    const nextPublishAt =
+      input.publishAt !== undefined
+        ? input.publishAt
+          ? new Date(input.publishAt)
+          : null
+        : existing.publishAt;
+    if (videoCreated) {
+      const changed: string[] = [];
+      if (input.accountId !== undefined && input.accountId !== existing.accountId) {
+        changed.push("channel");
+      }
+      if (input.title !== undefined && input.title !== existing.title) {
+        changed.push("title");
+      }
+      if (input.description !== undefined && input.description !== existing.description) {
+        changed.push("description");
+      }
+      if (
+        input.tags !== undefined &&
+        JSON.stringify(input.tags) !== JSON.stringify(this.parseTags(existing.tagsJson))
+      ) {
+        changed.push("tags");
+      }
+      if (input.categoryId !== undefined && input.categoryId !== existing.categoryId) {
+        changed.push("category");
+      }
+      if (input.privacyStatus !== undefined && input.privacyStatus !== existing.privacyStatus) {
+        changed.push("privacy");
+      }
+      if (
+        input.publishAt !== undefined &&
+        (nextPublishAt?.getTime() ?? null) !== (existing.publishAt?.getTime() ?? null)
+      ) {
+        changed.push("schedule");
+      }
+      if (changed.length > 0) {
+        throw new ConflictException(
+          `The YouTube video already exists, so ${changed.join(", ")} cannot be changed. Only the thumbnail and playlist can be updated; create a new upload for other changes.`,
+        );
+      }
+    }
+
     if (input.accountId !== undefined) {
       await this.ensureAccountForDraft(input.accountId);
     }
@@ -670,22 +1306,29 @@ export class YoutubeService implements OnApplicationBootstrap {
       await this.ensureThumbnailRecord(input.thumbnailId, existing.videoExport.race.projectId);
     }
     const finalPrivacy = input.privacyStatus ?? existing.privacyStatus;
-    const finalPublishAt =
-      input.publishAt !== undefined
-        ? input.publishAt
-        : existing.publishAt
-          ? existing.publishAt.toISOString()
-          : null;
-    this.validateSchedule(finalPublishAt, finalPrivacy);
+    const finalPublishAt = nextPublishAt ? nextPublishAt.toISOString() : null;
+    this.validateSchedule(finalPublishAt, finalPrivacy, { requireFuture: !videoCreated });
 
-    const data: Prisma.YouTubeUploadUpdateInput = {};
+    const thumbnailChanged =
+      input.thumbnailId !== undefined && (input.thumbnailId ?? null) !== existing.thumbnailId;
+    const playlistChanged =
+      input.playlistId !== undefined && (input.playlistId ?? null) !== existing.playlistId;
+
+    const data: Prisma.YouTubeUploadUncheckedUpdateManyInput = {
+      status: "DRAFT",
+      approvedAt: null,
+      errorMessage: null,
+      progress: videoCreated ? Math.max(existing.progress, 90) : 0,
+      thumbnailAppliedChecksum:
+        videoCreated && !thumbnailChanged ? existing.thumbnailAppliedChecksum : null,
+      playlistAppliedId: videoCreated && !playlistChanged ? existing.playlistAppliedId : null,
+      ...SESSION_CLEAR,
+    };
     if (input.accountId !== undefined) {
-      data.account = { connect: { id: input.accountId } };
+      data.accountId = input.accountId;
     }
     if (input.thumbnailId !== undefined) {
-      data.thumbnail = input.thumbnailId
-        ? { connect: { id: input.thumbnailId } }
-        : { disconnect: true };
+      data.thumbnailId = input.thumbnailId ?? null;
     }
     if (input.title !== undefined) {
       data.title = input.title;
@@ -706,11 +1349,60 @@ export class YoutubeService implements OnApplicationBootstrap {
       data.privacyStatus = input.privacyStatus;
     }
     if (input.publishAt !== undefined) {
-      data.publishAt = input.publishAt ? new Date(input.publishAt) : null;
+      data.publishAt = nextPublishAt;
     }
-    const row = await this.prisma.youTubeUpload.update({
-      where: { id },
+    const updated = await this.prisma.youTubeUpload.updateMany({
+      where: { id, status: existing.status, approvedAt: existing.approvedAt },
       data,
+    });
+    if (updated.count === 0) {
+      throw new ConflictException("Upload changed state while editing; refresh and try again.");
+    }
+    await this.emitUploadSnapshot(id);
+    const row = await this.prisma.youTubeUpload.findUniqueOrThrow({
+      where: { id },
+      include: uploadInclude,
+    });
+    return this.toUploadRecord(row);
+  }
+
+  async reconcileUpload(id: string) {
+    const existing = await this.prisma.youTubeUpload.findUnique({
+      where: { id },
+      select: { id: true, status: true, youtubeVideoId: true },
+    });
+    if (!existing) {
+      throw new NotFoundException(`Upload ${id} was not found`);
+    }
+    if (existing.youtubeVideoId) {
+      throw new ConflictException(
+        "A YouTube video already exists for this upload. Approve the upload again to finish the remaining steps instead of reconciling.",
+      );
+    }
+    if (existing.status !== "RECONCILIATION_REQUIRED") {
+      throw new ConflictException(
+        `Upload ${id} does not require reconciliation (status ${existing.status}).`,
+      );
+    }
+    const updated = await this.prisma.youTubeUpload.updateMany({
+      where: { id, status: "RECONCILIATION_REQUIRED", youtubeVideoId: null },
+      data: {
+        status: "FAILED",
+        approvedAt: null,
+        progress: 0,
+        errorMessage:
+          "Manual reconciliation confirmed that no video was kept on YouTube. Review the upload and approve it again to retry.",
+        thumbnailAppliedChecksum: null,
+        playlistAppliedId: null,
+        ...SESSION_CLEAR,
+      },
+    });
+    if (updated.count === 0) {
+      throw new ConflictException("Upload changed state while reconciling; refresh and try again.");
+    }
+    await this.emitUploadSnapshot(id);
+    const row = await this.prisma.youTubeUpload.findUniqueOrThrow({
+      where: { id },
       include: uploadInclude,
     });
     return this.toUploadRecord(row);
@@ -794,6 +1486,40 @@ export class YoutubeService implements OnApplicationBootstrap {
     return { path: filePath, bytes: bytes.length, contentType, checksum };
   }
 
+  private async hashFileSha256(filePath: string): Promise<{ bytes: number; checksum: string }> {
+    let handle: FileHandle;
+    try {
+      handle = await open(filePath, "r");
+    } catch {
+      throw new UploadStageError(
+        "The video export file is missing from storage. Re-render the race and retry the upload.",
+      );
+    }
+    try {
+      const hash = createHash("sha256");
+      const buffer = Buffer.alloc(1024 * 1024);
+      let total = 0;
+      for (;;) {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, total);
+        if (bytesRead <= 0) {
+          break;
+        }
+        hash.update(buffer.subarray(0, bytesRead));
+        total += bytesRead;
+      }
+      return { bytes: total, checksum: hash.digest("hex") };
+    } catch (error) {
+      if (error instanceof UploadStageError) {
+        throw error;
+      }
+      throw new UploadStageError(
+        "The video export file could not be read from storage. Re-render the race and retry the upload.",
+      );
+    } finally {
+      await handle.close();
+    }
+  }
+
   async approveUpload(id: string) {
     const existing = await this.prisma.youTubeUpload.findUnique({
       where: { id },
@@ -808,6 +1534,11 @@ export class YoutubeService implements OnApplicationBootstrap {
     if (existing.status === "PUBLISHED" || existing.status === "SCHEDULED") {
       throw new ConflictException(`Upload ${id} has already been published`);
     }
+    if (existing.status === "RECONCILIATION_REQUIRED") {
+      throw new ConflictException(
+        "This upload requires manual reconciliation before it can be retried. Check YouTube Studio first.",
+      );
+    }
     if (existing.account.status === "REAUTH_REQUIRED") {
       throw new ConflictException(
         "YouTube account needs re-authorization. Reconnect the channel, then approve the upload again.",
@@ -821,24 +1552,47 @@ export class YoutubeService implements OnApplicationBootstrap {
     if (existing.account.status !== "CONNECTED") {
       throw new ConflictException("YouTube account is not connected");
     }
-    this.requireEncryptionKey();
+    this.requireKeyring();
 
-    if (!existing.videoExport) {
-      throw new BadRequestException(
-        "The video export for this upload no longer exists. Create a new draft with another export.",
-      );
-    }
-    const exportPath = this.resolveStoragePath(existing.videoExport.relativePath, "exports");
-    let exportInfo;
-    try {
-      exportInfo = await stat(exportPath);
-    } catch {
-      throw new ConflictException(
-        "The video export file is missing from storage. Re-render the race or choose another export.",
-      );
-    }
-    if (!exportInfo.isFile() || exportInfo.size <= 0) {
-      throw new BadRequestException("The video export file is empty or invalid");
+    const videoCreated = Boolean(existing.youtubeVideoId);
+    if (!videoCreated) {
+      if (!existing.videoExport) {
+        throw new BadRequestException(
+          "The video export for this upload no longer exists. Create a new draft with another export.",
+        );
+      }
+      const exportPath = this.resolveStoragePath(existing.videoExport.relativePath, "exports");
+      let exportInfo;
+      try {
+        exportInfo = await stat(exportPath);
+      } catch {
+        throw new ConflictException(
+          "The video export file is missing from storage. Re-render the race or choose another export.",
+        );
+      }
+      if (!exportInfo.isFile() || exportInfo.size <= 0) {
+        throw new BadRequestException("The video export file is empty or invalid");
+      }
+      let fileDigest: { bytes: number; checksum: string };
+      try {
+        fileDigest = await this.hashFileSha256(exportPath);
+      } catch (error) {
+        throw new ConflictException(
+          error instanceof Error
+            ? error.message
+            : "The video export file could not be read from storage.",
+        );
+      }
+      const expectedBytes = existing.videoExport.bytes;
+      if (
+        fileDigest.bytes !== exportInfo.size ||
+        (expectedBytes > 0 && exportInfo.size !== expectedBytes) ||
+        fileDigest.checksum !== existing.videoExport.checksum.trim().toLowerCase()
+      ) {
+        throw new BadRequestException(
+          "The video export file does not match its stored checksum or size. Re-render the race or choose another export.",
+        );
+      }
     }
 
     if (existing.thumbnailId) {
@@ -847,7 +1601,10 @@ export class YoutubeService implements OnApplicationBootstrap {
           "The selected thumbnail was deleted. Edit the upload to choose another thumbnail or clear the selection.",
         );
       }
-      if (existing.thumbnail.projectId !== existing.videoExport.race.projectId) {
+      if (
+        existing.videoExport &&
+        existing.thumbnail.projectId !== existing.videoExport.race.projectId
+      ) {
         throw new BadRequestException(
           "Thumbnail must belong to the same project as the video export",
         );
@@ -855,7 +1612,9 @@ export class YoutubeService implements OnApplicationBootstrap {
       await this.resolveThumbnailFile(existing.thumbnail);
     }
 
-    this.validateSchedule(existing.publishAt, existing.privacyStatus);
+    this.validateSchedule(existing.publishAt, existing.privacyStatus, {
+      requireFuture: !videoCreated,
+    });
 
     // A monotonically increasing approval stamp identifies this approval run so
     // a late runner from an earlier approval cannot overwrite a newer attempt.
@@ -866,7 +1625,7 @@ export class YoutubeService implements OnApplicationBootstrap {
         status: "AWAITING_APPROVAL",
         approvedAt,
         errorMessage: null,
-        progress: 0,
+        progress: videoCreated ? Math.max(existing.progress, 90) : 0,
       },
     });
     if (claimed.count === 0) {
@@ -887,10 +1646,21 @@ export class YoutubeService implements OnApplicationBootstrap {
   async cancelUpload(id: string) {
     const existing = await this.prisma.youTubeUpload.findUnique({
       where: { id },
-      select: { id: true, status: true },
+      select: {
+        id: true,
+        status: true,
+        youtubeVideoId: true,
+        sessionLastRequestEnd: true,
+        sessionTotalBytes: true,
+      },
     });
     if (!existing) {
       throw new NotFoundException(`Upload ${id} was not found`);
+    }
+    if (existing.status === "RECONCILIATION_REQUIRED") {
+      throw new ConflictException(
+        "This upload requires manual reconciliation and cannot be cancelled. Check YouTube Studio first.",
+      );
     }
     if (
       existing.status === "PUBLISHED" ||
@@ -910,6 +1680,23 @@ export class YoutubeService implements OnApplicationBootstrap {
       throw new ConflictException("Upload changed state while cancelling; refresh and try again.");
     }
     this.activeControllers.get(id)?.abort();
+    const cancelled = await this.prisma.youTubeUpload.findUnique({
+      where: { id },
+      select: {
+        youtubeVideoId: true,
+        sessionLastRequestEnd: true,
+        sessionTotalBytes: true,
+      },
+    });
+    if (cancelled && !cancelled.youtubeVideoId && !this.sessionFinalAttempted(cancelled)) {
+      // No final chunk request was in flight, so YouTube cannot have created a
+      // video from this session. Discard the partial session so the next
+      // approval starts from a clean resumable upload.
+      await this.prisma.youTubeUpload.updateMany({
+        where: { id, status: "CANCELLED" },
+        data: { ...SESSION_CLEAR },
+      });
+    }
     await this.emitUploadSnapshot(id);
     const row = await this.prisma.youTubeUpload.findUniqueOrThrow({
       where: { id },
@@ -938,24 +1725,11 @@ export class YoutubeService implements OnApplicationBootstrap {
   private async persistAndEmit(params: {
     id: string;
     approvedAt: Date;
-    status?: string;
-    progress: number;
-    youtubeVideoId?: string | null;
-    errorMessage?: string | null;
     signal: AbortSignal;
+    data: Prisma.YouTubeUploadUpdateManyMutationInput;
   }): Promise<void> {
     if (params.signal.aborted) {
       throw new GoogleCancelledError();
-    }
-    const data: Prisma.YouTubeUploadUpdateManyMutationInput = { progress: params.progress };
-    if (params.status) {
-      data.status = params.status;
-    }
-    if (params.youtubeVideoId) {
-      data.youtubeVideoId = params.youtubeVideoId;
-    }
-    if (params.errorMessage !== undefined) {
-      data.errorMessage = params.errorMessage;
     }
     const updated = await this.prisma.youTubeUpload.updateMany({
       where: {
@@ -963,7 +1737,7 @@ export class YoutubeService implements OnApplicationBootstrap {
         status: { in: [...ACTIVE_UPLOAD_STATUSES] },
         approvedAt: params.approvedAt,
       },
-      data,
+      data: params.data,
     });
     if (updated.count === 0) {
       throw new GoogleCancelledError();
@@ -1016,22 +1790,16 @@ export class YoutubeService implements OnApplicationBootstrap {
     if (account.status !== "CONNECTED") {
       throw new ReauthRequiredError(REAUTH_UPLOAD_MESSAGE);
     }
-    let key: Buffer;
-    try {
-      key = parseTokenEncryptionKey(this.tokenEncryptionKeyRaw);
-    } catch (error) {
-      throw new ReauthRequiredError(
-        error instanceof Error
-          ? `${error.message} Reconnect the channel after fixing the key.`
-          : "TOKEN_ENCRYPTION_KEY is not configured.",
-      );
-    }
+    const keyring = this.buildKeyring();
     const needsRefresh =
       forceRefresh || account.tokenExpiresAt.getTime() <= Date.now() + TOKEN_REFRESH_BUFFER_MS;
     if (!needsRefresh) {
       try {
-        return decryptToken(account.accessTokenEnc, key);
-      } catch {
+        return decryptWithKeyring(account.accessTokenEnc, keyring, "youtube-token");
+      } catch (error) {
+        if (!(error instanceof TokenCryptoError)) {
+          throw error;
+        }
         // Fall through and try to refresh using the stored refresh token.
       }
     }
@@ -1042,11 +1810,14 @@ export class YoutubeService implements OnApplicationBootstrap {
     }
     let refreshToken: string;
     try {
-      refreshToken = decryptToken(account.refreshTokenEnc, key);
-    } catch {
-      throw new ReauthRequiredError(
-        "Stored YouTube credentials could not be decrypted. Reconnect the channel and approve the upload again.",
-      );
+      refreshToken = decryptWithKeyring(account.refreshTokenEnc, keyring, "youtube-token");
+    } catch (error) {
+      if (error instanceof TokenCryptoError) {
+        throw new TokenCryptoError(
+          `${error.message} Fix the encryption key configuration, then rotate or approve again.`,
+        );
+      }
+      throw error;
     }
     let tokens;
     try {
@@ -1063,14 +1834,19 @@ export class YoutubeService implements OnApplicationBootstrap {
     let accessTokenEnc: string;
     let refreshTokenEnc: string;
     try {
-      accessTokenEnc = encryptToken(tokens.accessToken, key);
-      refreshTokenEnc = tokens.refreshToken
-        ? encryptToken(tokens.refreshToken, key)
-        : account.refreshTokenEnc;
-    } catch {
-      throw new ReauthRequiredError(
-        "YouTube tokens could not be encrypted. Check TOKEN_ENCRYPTION_KEY and reconnect the channel.",
+      accessTokenEnc = encryptWithKeyring(tokens.accessToken, keyring, "youtube-token");
+      refreshTokenEnc = encryptWithKeyring(
+        tokens.refreshToken ?? refreshToken,
+        keyring,
+        "youtube-token",
       );
+    } catch (error) {
+      if (error instanceof TokenCryptoError) {
+        throw new TokenCryptoError(
+          `${error.message} Fix the encryption key configuration, then approve the upload again.`,
+        );
+      }
+      throw error;
     }
     const tokenExpiresAt = new Date(Date.now() + tokens.expiresInSec * 1000);
     const scopes = tokens.scopes.length > 0 ? tokens.scopes.join(" ") : account.scopes;
@@ -1162,9 +1938,39 @@ export class YoutubeService implements OnApplicationBootstrap {
     let accountId = "";
     let approvalStamp: Date | null = null;
     try {
+      const candidate = await this.prisma.youTubeUpload.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          status: true,
+          approvedAt: true,
+          accountId: true,
+          youtubeVideoId: true,
+          progress: true,
+        },
+      });
+      if (!candidate || candidate.status !== "AWAITING_APPROVAL" || !candidate.approvedAt) {
+        return;
+      }
+      const hasVideo = Boolean(candidate.youtubeVideoId);
       const started = await this.prisma.youTubeUpload.updateMany({
-        where: { id, status: "AWAITING_APPROVAL", approvedAt: { not: null } },
-        data: { status: "UPLOADING", progress: 0, errorMessage: null },
+        where: { id, status: "AWAITING_APPROVAL", approvedAt: candidate.approvedAt },
+        data: {
+          status: "UPLOADING",
+          progress: hasVideo ? Math.max(candidate.progress, 90) : 0,
+          errorMessage: null,
+          ...(hasVideo
+            ? {}
+            : {
+                // Mark the upload as owned by this approval run before any
+                // network call. A crash before the resumable session exists
+                // can then be distinguished from legacy non-tracked rows.
+                sessionApprovedAt: candidate.approvedAt,
+                sessionAccountId: candidate.accountId,
+                thumbnailAppliedChecksum: null,
+                playlistAppliedId: null,
+              }),
+        },
       });
       if (started.count === 0) {
         return;
@@ -1179,8 +1985,8 @@ export class YoutubeService implements OnApplicationBootstrap {
       await this.emitUploadSnapshot(id);
 
       let youtubeVideoId = row.youtubeVideoId;
-      let progress = 0;
-      let status = "UPLOADING";
+      let progress = Math.max(row.progress, hasVideo ? 90 : 0);
+      const knownSessionUris: string[] = [];
 
       if (!youtubeVideoId) {
         if (!row.videoExportId) {
@@ -1212,191 +2018,609 @@ export class YoutubeService implements OnApplicationBootstrap {
             "The video export file is missing from storage. Re-render the race and retry the upload.",
           );
         }
-        const metadata = {
-          title: row.title,
-          description: row.description,
-          tags: this.parseTags(row.tagsJson),
-          categoryId: row.categoryId,
-          privacyStatus: row.privacyStatus,
-          publishAt: row.publishAt ? row.publishAt.toISOString() : null,
-        };
-        const sessionUri = await this.withTransientRetry(
-          "Starting the resumable upload",
-          controller,
-          () =>
-            this.withAccessToken(row.accountId, (accessToken) =>
-              this.client.createResumableUpload({
-                accessToken,
-                metadata,
-                totalBytes,
-                contentType: "video/mp4",
-                signal: controller.signal,
-              }),
-            ),
-        );
-        await this.persistAndEmit({
-          id: row.id,
-          approvedAt,
-          status: "UPLOADING",
-          progress: 0,
-          youtubeVideoId,
-          errorMessage: null,
-          signal: controller.signal,
-        });
-        const handle = await open(filePath, "r");
+        const expectedChecksum = normalizeChecksum(exportRow.checksum);
+        const fileDigest = await this.hashFileSha256(filePath);
+        if (
+          fileDigest.bytes !== totalBytes ||
+          (exportRow.bytes > 0 && totalBytes !== exportRow.bytes) ||
+          fileDigest.checksum !== expectedChecksum
+        ) {
+          throw new UploadStageError(
+            "The video export file does not match its stored checksum or size. Re-render the race and retry the upload.",
+          );
+        }
+        let keyring: TokenKeyring;
         try {
-          let offset = 0;
-          let failures = 0;
-          while (offset < totalBytes) {
-            if (controller.signal.aborted) {
-              throw new GoogleCancelledError();
-            }
-            const length = Math.min(this.chunkBytes, totalBytes - offset);
-            const chunk = await this.readChunk(handle, offset, length);
-            let result: ChunkUploadResult;
-            try {
-              result = await this.withAccessToken(row.accountId, (accessToken) =>
-                this.client.uploadChunk({
-                  accessToken,
-                  sessionUri,
-                  chunk,
-                  start: offset,
-                  totalBytes,
-                  signal: controller.signal,
-                }),
+          keyring = this.buildKeyring();
+        } catch (error) {
+          if (error instanceof TokenCryptoError) {
+            throw error;
+          }
+          throw new TokenCryptoError(
+            error instanceof Error ? error.message : "YouTube token encryption is not configured.",
+          );
+        }
+
+        let hasValidSession = false;
+        let sessionUri = "";
+        let startOffset = 0;
+
+        if (row.sessionUriEnc) {
+          const bindingMatches =
+            row.sessionApprovedAt !== null &&
+            row.sessionApprovedAt.getTime() <= approvedAt.getTime() &&
+            row.sessionAccountId === row.accountId &&
+            normalizeChecksum(row.sessionChecksum) === expectedChecksum &&
+            row.sessionTotalBytes === totalBytes;
+          const finalAttempted = this.sessionFinalAttempted(row);
+          if (!bindingMatches) {
+            if (finalAttempted) {
+              throw new ManualReconciliationError(
+                "The stored resumable upload session no longer matches this upload and the final upload request may have completed. Check YouTube Studio before retrying.",
               );
-              failures = 0;
+            }
+            await this.persistAndEmit({
+              id: row.id,
+              approvedAt,
+              signal: controller.signal,
+              data: { status: "UPLOADING", progress: 0, errorMessage: null, ...SESSION_CLEAR },
+            });
+            progress = 0;
+          } else {
+            try {
+              sessionUri = decryptWithKeyring(row.sessionUriEnc, keyring, "youtube-upload-session");
+              knownSessionUris.push(sessionUri);
+              hasValidSession = true;
             } catch (error) {
-              if (error instanceof GoogleCancelledError || controller.signal.aborted) {
-                throw new GoogleCancelledError();
-              }
-              if (error instanceof ReauthRequiredError || error instanceof TokenCryptoError) {
+              if (!(error instanceof TokenCryptoError)) {
                 throw error;
               }
-              const retryable =
-                error instanceof GoogleNetworkError ||
-                (error instanceof GoogleApiError && error.retryable);
-              if (!retryable) {
-                throw error;
-              }
-              failures += 1;
-              if (failures > this.retryAttempts) {
-                const detail = error instanceof Error ? error.message : "unknown error";
-                throw new UploadStageError(
-                  `Video upload failed after ${this.retryAttempts} retries: ${detail}`,
+              if (finalAttempted) {
+                throw new ManualReconciliationError(
+                  `${error.message} The final upload request may have completed. Check YouTube Studio before retrying.`,
                 );
               }
-              await this.sleepWithAbort(this.retryBaseMs * 2 ** (failures - 1), controller.signal);
-              // Ask YouTube how much it actually received before resuming.
-              try {
-                const statusResult = await this.withAccessToken(row.accountId, (accessToken) =>
+              await this.persistAndEmit({
+                id: row.id,
+                approvedAt,
+                signal: controller.signal,
+                data: { status: "UPLOADING", progress: 0, errorMessage: null, ...SESSION_CLEAR },
+              });
+              progress = 0;
+            }
+          }
+        } else if (row.sessionLastRequestEnd !== null) {
+          throw new ManualReconciliationError(
+            "The upload session was not persisted and the final upload request may have completed. Check YouTube Studio before retrying.",
+          );
+        }
+
+        if (hasValidSession) {
+          let statusResult: ChunkUploadResult | null = null;
+          try {
+            statusResult = await this.withTransientRetry(
+              "Checking the resumable upload status",
+              controller,
+              () =>
+                this.withAccessToken(row.accountId, (accessToken) =>
                   this.client.queryUploadStatus({
                     accessToken,
                     sessionUri,
                     totalBytes,
-                    signal: controller.signal,
+                    timeoutMs: STARTUP_QUERY_TIMEOUT_MS,
                   }),
-                );
-                if (statusResult.done) {
-                  youtubeVideoId = statusResult.videoId;
-                  offset = totalBytes;
-                  progress = 90;
-                  await this.persistAndEmit({
-                    id: row.id,
-                    approvedAt,
-                    status: "UPLOADING",
-                    progress,
-                    youtubeVideoId,
-                    errorMessage: null,
-                    signal: controller.signal,
-                  });
-                  break;
-                }
-                offset = statusResult.nextOffset;
-                progress = Math.max(progress, Math.min(90, Math.round((offset / totalBytes) * 90)));
-                await this.persistAndEmit({
-                  id: row.id,
-                  approvedAt,
-                  status: "UPLOADING",
-                  progress,
-                  youtubeVideoId,
-                  errorMessage: null,
-                  signal: controller.signal,
-                });
-              } catch (queryError) {
-                if (queryError instanceof GoogleCancelledError || controller.signal.aborted) {
-                  throw new GoogleCancelledError();
-                }
-                if (queryError instanceof ReauthRequiredError) {
-                  throw queryError;
-                }
-                if (queryError instanceof TokenCryptoError) {
-                  throw queryError;
-                }
-                if (queryError instanceof GoogleApiError && !queryError.retryable) {
-                  throw queryError;
-                }
-                // Keep the last confirmed offset and retry the same chunk.
-              }
-              continue;
+                ),
+            );
+          } catch (error) {
+            if (error instanceof GoogleCancelledError || controller.signal.aborted) {
+              throw new GoogleCancelledError();
             }
-            if (result.done) {
-              youtubeVideoId = result.videoId;
-              offset = totalBytes;
+            if (error instanceof ReauthRequiredError || error instanceof TokenCryptoError) {
+              throw error;
+            }
+            if (error instanceof GoogleCompletionError) {
+              throw new ManualReconciliationError(error.message);
+            }
+            const finalAttempted = this.sessionFinalAttempted(row);
+            if (error instanceof GoogleProtocolError) {
+              if (finalAttempted) {
+                throw new ManualReconciliationError(
+                  `${error.message} Check YouTube Studio before retrying.`,
+                );
+              }
+              throw new UploadStageError(
+                sanitizeUploadErrorMessage(
+                  `${error.message} Approve the upload again to re-check the upload status.`,
+                  knownSessionUris,
+                ),
+              );
+            }
+            if (
+              error instanceof GoogleApiError &&
+              (error.status === 404 || error.status === 410 || error.status === 400)
+            ) {
+              if (finalAttempted) {
+                throw new ManualReconciliationError(
+                  "YouTube no longer recognizes the resumable upload session and the final upload request may have completed. Check YouTube Studio before retrying.",
+                );
+              }
+              await this.persistAndEmit({
+                id: row.id,
+                approvedAt,
+                signal: controller.signal,
+                data: { status: "UPLOADING", progress: 0, errorMessage: null, ...SESSION_CLEAR },
+              });
+              hasValidSession = false;
+              sessionUri = "";
+              progress = 0;
+            } else {
+              const detail =
+                error instanceof UploadStageError
+                  ? error.message
+                  : error instanceof GoogleApiError
+                    ? error.safeMessage
+                    : error instanceof GoogleNetworkError
+                      ? error.message
+                      : "The resumable upload status could not be confirmed.";
+              if (finalAttempted) {
+                throw new ManualReconciliationError(
+                  sanitizeUploadErrorMessage(
+                    `${detail} Check YouTube Studio before retrying.`,
+                    knownSessionUris,
+                  ),
+                );
+              }
+              throw new UploadStageError(sanitizeUploadErrorMessage(detail, knownSessionUris));
+            }
+          }
+          if (hasValidSession) {
+            if (!statusResult) {
+              throw new UploadStageError("The resumable upload status could not be confirmed.");
+            }
+            if (statusResult.done) {
+              youtubeVideoId = statusResult.videoId;
               progress = 90;
               await this.persistAndEmit({
                 id: row.id,
                 approvedAt,
-                status: "UPLOADING",
-                progress,
-                youtubeVideoId,
-                errorMessage: null,
                 signal: controller.signal,
+                data: {
+                  status: "UPLOADING",
+                  progress,
+                  youtubeVideoId,
+                  errorMessage: null,
+                  ...SESSION_CLEAR,
+                },
               });
-              break;
+            } else if (statusResult.nextOffset >= totalBytes) {
+              throw new ManualReconciliationError(
+                "YouTube confirmed all bytes were received but did not return a video id. Check YouTube Studio before retrying.",
+              );
+            } else {
+              startOffset = statusResult.nextOffset;
+              progress = this.progressForOffset(startOffset, totalBytes);
+              await this.persistAndEmit({
+                id: row.id,
+                approvedAt,
+                signal: controller.signal,
+                data: {
+                  status: "UPLOADING",
+                  progress,
+                  sessionConfirmedOffset: startOffset,
+                  sessionLastRequestEnd: null,
+                  errorMessage: null,
+                },
+              });
             }
-            offset = result.nextOffset;
-            progress = Math.max(progress, Math.min(90, Math.round((offset / totalBytes) * 90)));
+          }
+        }
+
+        if (!youtubeVideoId) {
+          if (!hasValidSession) {
             await this.persistAndEmit({
               id: row.id,
               approvedAt,
-              status: "UPLOADING",
-              progress,
-              youtubeVideoId,
-              errorMessage: null,
               signal: controller.signal,
+              data: {
+                status: "UPLOADING",
+                progress: 0,
+                errorMessage: null,
+                sessionUriEnc: null,
+                sessionApprovedAt: approvedAt,
+                sessionAccountId: row.accountId,
+                sessionChecksum: expectedChecksum,
+                sessionTotalBytes: totalBytes,
+                sessionConfirmedOffset: 0,
+                sessionLastRequestEnd: null,
+                thumbnailAppliedChecksum: null,
+                playlistAppliedId: null,
+              },
             });
+            const metadata = {
+              title: row.title,
+              description: row.description,
+              tags: this.parseTags(row.tagsJson),
+              categoryId: row.categoryId,
+              privacyStatus: row.privacyStatus,
+              publishAt: row.publishAt ? row.publishAt.toISOString() : null,
+            };
+            sessionUri = await this.withTransientRetry(
+              "Starting the resumable upload",
+              controller,
+              () =>
+                this.withAccessToken(row.accountId, (accessToken) =>
+                  this.client.createResumableUpload({
+                    accessToken,
+                    metadata,
+                    totalBytes,
+                    contentType: "video/mp4",
+                    signal: controller.signal,
+                  }),
+                ),
+            );
+            knownSessionUris.push(sessionUri);
+            const sessionUriEnc = encryptWithKeyring(sessionUri, keyring, "youtube-upload-session");
+            await this.persistAndEmit({
+              id: row.id,
+              approvedAt,
+              signal: controller.signal,
+              data: {
+                status: "UPLOADING",
+                progress: 0,
+                errorMessage: null,
+                sessionUriEnc,
+                sessionApprovedAt: approvedAt,
+                sessionAccountId: row.accountId,
+                sessionChecksum: expectedChecksum,
+                sessionTotalBytes: totalBytes,
+                sessionConfirmedOffset: 0,
+                sessionLastRequestEnd: null,
+              },
+            });
+            startOffset = 0;
+            progress = 0;
           }
-        } finally {
-          await handle.close();
-        }
-        if (!youtubeVideoId) {
-          throw new UploadStageError("YouTube did not return a video id for the uploaded video.");
+
+          const handle = await open(filePath, "r");
+          try {
+            let offset = startOffset;
+            let failures = 0;
+            while (offset < totalBytes) {
+              if (controller.signal.aborted) {
+                throw new GoogleCancelledError();
+              }
+              const length = Math.min(this.chunkBytes, totalBytes - offset);
+              const chunk = await this.readChunk(handle, offset, length);
+              const requestEnd = offset + length - 1;
+              const chunkIsFinal = requestEnd >= totalBytes - 1;
+              progress = Math.max(progress, this.progressForOffset(offset, totalBytes));
+              await this.persistAndEmit({
+                id: row.id,
+                approvedAt,
+                signal: controller.signal,
+                data: {
+                  status: "UPLOADING",
+                  progress,
+                  sessionLastRequestEnd: requestEnd,
+                  sessionTotalBytes: totalBytes,
+                  errorMessage: null,
+                },
+              });
+              let result: ChunkUploadResult | null = null;
+              try {
+                result = await this.withAccessToken(row.accountId, (accessToken) =>
+                  this.client.uploadChunk({
+                    accessToken,
+                    sessionUri,
+                    chunk,
+                    start: offset,
+                    totalBytes,
+                    signal: controller.signal,
+                  }),
+                );
+                failures = 0;
+              } catch (error) {
+                if (error instanceof GoogleCancelledError || controller.signal.aborted) {
+                  throw new GoogleCancelledError();
+                }
+                if (error instanceof ReauthRequiredError || error instanceof TokenCryptoError) {
+                  throw error;
+                }
+                if (error instanceof GoogleCompletionError) {
+                  throw new ManualReconciliationError(error.message);
+                }
+                if (error instanceof GoogleProtocolError) {
+                  if (chunkIsFinal) {
+                    throw new ManualReconciliationError(
+                      `${error.message} Check YouTube Studio before retrying.`,
+                    );
+                  }
+                  await this.persistAndEmit({
+                    id: row.id,
+                    approvedAt,
+                    signal: controller.signal,
+                    data: { sessionLastRequestEnd: null, errorMessage: null },
+                  });
+                  throw new UploadStageError(error.message);
+                }
+                if (
+                  error instanceof GoogleApiError &&
+                  (error.status === 404 || error.status === 410 || error.status === 400)
+                ) {
+                  if (chunkIsFinal) {
+                    throw new ManualReconciliationError(
+                      "YouTube no longer recognizes the resumable upload session and the final upload request may have completed. Check YouTube Studio before retrying.",
+                    );
+                  }
+                  await this.persistAndEmit({
+                    id: row.id,
+                    approvedAt,
+                    signal: controller.signal,
+                    data: {
+                      status: "UPLOADING",
+                      progress: 0,
+                      errorMessage: null,
+                      ...SESSION_CLEAR,
+                    },
+                  });
+                  throw new UploadStageError(
+                    "The YouTube upload session expired or was not found. Approve the upload again to start a new upload.",
+                  );
+                }
+                const retryable =
+                  error instanceof GoogleNetworkError ||
+                  (error instanceof GoogleApiError && error.retryable);
+                if (!retryable) {
+                  await this.persistAndEmit({
+                    id: row.id,
+                    approvedAt,
+                    signal: controller.signal,
+                    data: { sessionLastRequestEnd: null, errorMessage: null },
+                  });
+                  const detail =
+                    error instanceof GoogleApiError
+                      ? error.safeMessage
+                      : error instanceof Error
+                        ? error.message
+                        : "unknown error";
+                  throw new UploadStageError(sanitizeUploadErrorMessage(detail, knownSessionUris));
+                }
+                failures += 1;
+                let statusResult: ChunkUploadResult | null = null;
+                try {
+                  statusResult = await this.withAccessToken(row.accountId, (accessToken) =>
+                    this.client.queryUploadStatus({
+                      accessToken,
+                      sessionUri,
+                      totalBytes,
+                      signal: controller.signal,
+                    }),
+                  );
+                } catch (queryError) {
+                  if (queryError instanceof GoogleCancelledError || controller.signal.aborted) {
+                    throw new GoogleCancelledError();
+                  }
+                  if (
+                    queryError instanceof ReauthRequiredError ||
+                    queryError instanceof TokenCryptoError
+                  ) {
+                    throw queryError;
+                  }
+                  if (queryError instanceof GoogleCompletionError) {
+                    throw new ManualReconciliationError(queryError.message);
+                  }
+                  if (queryError instanceof GoogleProtocolError) {
+                    if (chunkIsFinal) {
+                      throw new ManualReconciliationError(
+                        `${queryError.message} Check YouTube Studio before retrying.`,
+                      );
+                    }
+                    await this.persistAndEmit({
+                      id: row.id,
+                      approvedAt,
+                      signal: controller.signal,
+                      data: { sessionLastRequestEnd: null, errorMessage: null },
+                    });
+                    throw new UploadStageError(queryError.message);
+                  }
+                  if (
+                    queryError instanceof GoogleApiError &&
+                    (queryError.status === 404 ||
+                      queryError.status === 410 ||
+                      queryError.status === 400)
+                  ) {
+                    if (chunkIsFinal) {
+                      throw new ManualReconciliationError(
+                        "YouTube no longer recognizes the resumable upload session and the final upload request may have completed. Check YouTube Studio before retrying.",
+                      );
+                    }
+                    await this.persistAndEmit({
+                      id: row.id,
+                      approvedAt,
+                      signal: controller.signal,
+                      data: {
+                        status: "UPLOADING",
+                        progress: 0,
+                        errorMessage: null,
+                        ...SESSION_CLEAR,
+                      },
+                    });
+                    throw new UploadStageError(
+                      "The YouTube upload session expired or was not found. Approve the upload again to start a new upload.",
+                    );
+                  }
+                  if (queryError instanceof GoogleApiError && !queryError.retryable) {
+                    if (chunkIsFinal) {
+                      throw new ManualReconciliationError(
+                        `${queryError.safeMessage} Check YouTube Studio before retrying.`,
+                      );
+                    }
+                    await this.persistAndEmit({
+                      id: row.id,
+                      approvedAt,
+                      signal: controller.signal,
+                      data: { sessionLastRequestEnd: null, errorMessage: null },
+                    });
+                    throw new UploadStageError(
+                      sanitizeUploadErrorMessage(queryError.safeMessage, knownSessionUris),
+                    );
+                  }
+                  // Network or retryable API error while querying: keep the
+                  // marker set and retry confirmation.
+                  statusResult = null;
+                }
+                if (statusResult) {
+                  if (statusResult.done) {
+                    youtubeVideoId = statusResult.videoId;
+                    progress = 90;
+                    await this.persistAndEmit({
+                      id: row.id,
+                      approvedAt,
+                      signal: controller.signal,
+                      data: {
+                        status: "UPLOADING",
+                        progress,
+                        youtubeVideoId,
+                        errorMessage: null,
+                        ...SESSION_CLEAR,
+                      },
+                    });
+                    break;
+                  }
+                  if (statusResult.nextOffset >= totalBytes) {
+                    throw new ManualReconciliationError(
+                      "YouTube confirmed all bytes were received but did not return a video id. Check YouTube Studio before retrying.",
+                    );
+                  }
+                  offset = statusResult.nextOffset;
+                  progress = Math.max(progress, this.progressForOffset(offset, totalBytes));
+                  await this.persistAndEmit({
+                    id: row.id,
+                    approvedAt,
+                    signal: controller.signal,
+                    data: {
+                      status: "UPLOADING",
+                      progress,
+                      sessionConfirmedOffset: offset,
+                      sessionLastRequestEnd: null,
+                      errorMessage: null,
+                    },
+                  });
+                  if (failures > this.retryAttempts) {
+                    throw new UploadStageError(
+                      `Video upload failed after ${this.retryAttempts} retries. Approve the upload again to resume from the confirmed byte offset.`,
+                    );
+                  }
+                  await this.sleepWithAbort(
+                    this.retryBaseMs * 2 ** (failures - 1),
+                    controller.signal,
+                  );
+                  continue;
+                }
+                if (failures > this.retryAttempts) {
+                  if (chunkIsFinal) {
+                    throw new ManualReconciliationError(
+                      `The final video upload request failed after ${this.retryAttempts} retries and its outcome could not be confirmed. Check YouTube Studio before retrying.`,
+                    );
+                  }
+                  throw new UploadStageError(
+                    `Video upload failed after ${this.retryAttempts} retries. Approve the upload again to resume the upload.`,
+                  );
+                }
+                await this.sleepWithAbort(
+                  this.retryBaseMs * 2 ** (failures - 1),
+                  controller.signal,
+                );
+                continue;
+              }
+              if (!result) {
+                throw new UploadStageError("Video upload failed without a response.");
+              }
+              if (result.done) {
+                youtubeVideoId = result.videoId;
+                progress = 90;
+                await this.persistAndEmit({
+                  id: row.id,
+                  approvedAt,
+                  signal: controller.signal,
+                  data: {
+                    status: "UPLOADING",
+                    progress,
+                    youtubeVideoId,
+                    errorMessage: null,
+                    ...SESSION_CLEAR,
+                  },
+                });
+                break;
+              }
+              if (result.nextOffset < 0 || result.nextOffset > requestEnd + 1) {
+                if (chunkIsFinal) {
+                  throw new ManualReconciliationError(
+                    "YouTube returned an invalid resumable upload offset for the final chunk. Check YouTube Studio before retrying.",
+                  );
+                }
+                await this.persistAndEmit({
+                  id: row.id,
+                  approvedAt,
+                  signal: controller.signal,
+                  data: { sessionLastRequestEnd: null, errorMessage: null },
+                });
+                throw new UploadStageError("YouTube returned an invalid resumable upload offset.");
+              }
+              offset = result.nextOffset;
+              progress = Math.max(progress, this.progressForOffset(offset, totalBytes));
+              await this.persistAndEmit({
+                id: row.id,
+                approvedAt,
+                signal: controller.signal,
+                data: {
+                  status: "UPLOADING",
+                  progress,
+                  sessionConfirmedOffset: offset,
+                  sessionLastRequestEnd: null,
+                  errorMessage: null,
+                },
+              });
+            }
+          } finally {
+            await handle.close();
+          }
+          if (!youtubeVideoId) {
+            throw new UploadStageError("YouTube did not return a video id for the uploaded video.");
+          }
         }
       } else {
         progress = Math.max(row.progress, 90);
         await this.persistAndEmit({
           id: row.id,
           approvedAt,
-          status: "UPLOADING",
-          progress,
-          youtubeVideoId,
-          errorMessage: null,
           signal: controller.signal,
+          data: {
+            status: "UPLOADING",
+            progress,
+            youtubeVideoId,
+            errorMessage: null,
+            ...SESSION_CLEAR,
+          },
         });
       }
 
       const videoId = youtubeVideoId;
-      status = "PROCESSING";
+      if (!videoId) {
+        throw new UploadStageError("YouTube did not return a video id for the uploaded video.");
+      }
       progress = Math.max(progress, 92);
       await this.persistAndEmit({
         id: row.id,
         approvedAt,
-        status: "PROCESSING",
-        progress,
-        youtubeVideoId: videoId,
-        errorMessage: null,
         signal: controller.signal,
+        data: {
+          status: "PROCESSING",
+          progress,
+          youtubeVideoId: videoId,
+          errorMessage: null,
+          ...SESSION_CLEAR,
+        },
       });
 
       if (row.thumbnailId) {
@@ -1415,60 +2639,89 @@ export class YoutubeService implements OnApplicationBootstrap {
             "The selected thumbnail was deleted before it could be uploaded.",
           );
         }
-        let thumbFile: Awaited<ReturnType<YoutubeService["resolveThumbnailFile"]>>;
-        try {
-          thumbFile = await this.resolveThumbnailFile(thumbnail);
-        } catch (error) {
-          if (error instanceof BadRequestException) {
-            throw new UploadStageError(error.message);
+        const markerMatches =
+          row.thumbnailAppliedChecksum !== null &&
+          normalizeChecksum(row.thumbnailAppliedChecksum) ===
+            normalizeChecksum(thumbnail.exportChecksum);
+        if (markerMatches) {
+          progress = Math.max(progress, 95);
+          await this.persistAndEmit({
+            id: row.id,
+            approvedAt,
+            signal: controller.signal,
+            data: {
+              status: "PROCESSING",
+              progress,
+              youtubeVideoId: videoId,
+              errorMessage: null,
+              ...SESSION_CLEAR,
+            },
+          });
+        } else {
+          let thumbFile: Awaited<ReturnType<YoutubeService["resolveThumbnailFile"]>>;
+          try {
+            thumbFile = await this.resolveThumbnailFile(thumbnail);
+          } catch (error) {
+            if (error instanceof BadRequestException) {
+              throw new UploadStageError(error.message);
+            }
+            throw error;
           }
-          throw error;
-        }
-        const thumbBytes = await this.readWholeFile(thumbFile.path, YOUTUBE_THUMBNAIL_MAX_BYTES);
-        const uploadedChecksum = createHash("sha256").update(thumbBytes).digest("hex");
-        if (uploadedChecksum !== thumbFile.checksum) {
-          throw new UploadStageError(
-            "Thumbnail export file changed before upload and no longer matches its stored checksum. Export the thumbnail again and retry the upload.",
+          const thumbChecksum = normalizeChecksum(thumbFile.checksum);
+          const thumbBytes = await this.readWholeFile(thumbFile.path, YOUTUBE_THUMBNAIL_MAX_BYTES);
+          const uploadedChecksum = createHash("sha256").update(thumbBytes).digest("hex");
+          if (uploadedChecksum !== thumbFile.checksum) {
+            throw new UploadStageError(
+              "Thumbnail export file changed before upload and no longer matches its stored checksum. Export the thumbnail again and retry the upload.",
+            );
+          }
+          await this.withTransientRetry("Setting the thumbnail", controller, () =>
+            this.withAccessToken(row.accountId, (accessToken) =>
+              this.client.setThumbnail({
+                accessToken,
+                videoId,
+                bytes: thumbBytes,
+                contentType: thumbFile.contentType,
+              }),
+            ),
           );
+          progress = Math.max(progress, 95);
+          await this.persistAndEmit({
+            id: row.id,
+            approvedAt,
+            signal: controller.signal,
+            data: {
+              status: "PROCESSING",
+              progress,
+              youtubeVideoId: videoId,
+              errorMessage: null,
+              thumbnailAppliedChecksum: thumbChecksum,
+              ...SESSION_CLEAR,
+            },
+          });
         }
-        await this.withTransientRetry("Setting the thumbnail", controller, () =>
-          this.withAccessToken(row.accountId, (accessToken) =>
-            this.client.setThumbnail({
-              accessToken,
-              videoId,
-              bytes: thumbBytes,
-              contentType: thumbFile.contentType,
-            }),
-          ),
-        );
-        progress = 95;
-        await this.persistAndEmit({
-          id: row.id,
-          approvedAt,
-          status: "PROCESSING",
-          progress,
-          youtubeVideoId: videoId,
-          errorMessage: null,
-          signal: controller.signal,
-        });
       }
 
-      if (row.playlistId) {
+      if (row.playlistId && row.playlistAppliedId !== row.playlistId) {
         const playlistId = row.playlistId;
         await this.withTransientRetry("Adding the video to the playlist", controller, () =>
           this.withAccessToken(row.accountId, (accessToken) =>
             this.client.insertPlaylistItem({ accessToken, playlistId, videoId }),
           ),
         );
-        progress = 98;
+        progress = Math.max(progress, 98);
         await this.persistAndEmit({
           id: row.id,
           approvedAt,
-          status: "PROCESSING",
-          progress,
-          youtubeVideoId: videoId,
-          errorMessage: null,
           signal: controller.signal,
+          data: {
+            status: "PROCESSING",
+            progress,
+            youtubeVideoId: videoId,
+            errorMessage: null,
+            playlistAppliedId: playlistId,
+            ...SESSION_CLEAR,
+          },
         });
       }
 
@@ -1481,11 +2734,12 @@ export class YoutubeService implements OnApplicationBootstrap {
           uploadedAt: new Date(),
           errorMessage: null,
           youtubeVideoId: videoId,
+          ...SESSION_CLEAR,
         },
       });
       if (finalized.count > 0) {
         await this.emitUploadSnapshot(id);
-        this.logger.log(`Upload ${id} completed with status ${finalStatus} (${status})`);
+        this.logger.log(`Upload ${id} completed with status ${finalStatus}`);
       }
     } catch (error) {
       if (error instanceof GoogleCancelledError || controller.signal.aborted) {
@@ -1506,11 +2760,34 @@ export class YoutubeService implements OnApplicationBootstrap {
             await this.emitUploadSnapshot(id).catch(() => undefined);
           }
         }
-      } else if (error instanceof ReauthRequiredError || error instanceof TokenCryptoError) {
-        const message =
-          error instanceof ReauthRequiredError
-            ? error.message
-            : `${error.message} Reconnect the channel and approve the upload again.`;
+      } else if (
+        error instanceof ManualReconciliationError ||
+        error instanceof GoogleCompletionError
+      ) {
+        const safeMessage = sanitizeUploadErrorMessage(error.message);
+        if (approvalStamp) {
+          const updated = await this.prisma.youTubeUpload
+            .updateMany({
+              where: {
+                id,
+                status: { in: [...ACTIVE_UPLOAD_STATUSES] },
+                approvedAt: approvalStamp,
+              },
+              data: {
+                status: "RECONCILIATION_REQUIRED",
+                approvedAt: null,
+                errorMessage: safeMessage,
+                ...SESSION_CLEAR,
+              },
+            })
+            .catch(() => ({ count: 0 }));
+          if (updated.count > 0) {
+            await this.emitUploadSnapshot(id).catch(() => undefined);
+            this.logger.warn(`Upload ${id} requires manual reconciliation`);
+          }
+        }
+      } else if (error instanceof ReauthRequiredError) {
+        const safeMessage = sanitizeUploadErrorMessage(error.message);
         if (approvalStamp) {
           const updated = await this.prisma.youTubeUpload
             .updateMany({
@@ -1522,7 +2799,7 @@ export class YoutubeService implements OnApplicationBootstrap {
               data: {
                 status: "DRAFT",
                 approvedAt: null,
-                errorMessage: message.slice(0, 500),
+                errorMessage: safeMessage,
               },
             })
             .catch(() => ({ count: 0 }));
@@ -1539,6 +2816,30 @@ export class YoutubeService implements OnApplicationBootstrap {
             this.logger.warn(`Upload ${id} paused as draft; account ${accountId} requires reauth`);
           }
         }
+      } else if (error instanceof TokenCryptoError) {
+        const safeMessage = sanitizeUploadErrorMessage(
+          `${error.message} Fix the encryption key configuration, then approve the upload again.`,
+        );
+        if (approvalStamp) {
+          const updated = await this.prisma.youTubeUpload
+            .updateMany({
+              where: {
+                id,
+                status: { in: [...ACTIVE_UPLOAD_STATUSES] },
+                approvedAt: approvalStamp,
+              },
+              data: {
+                status: "FAILED",
+                approvedAt: null,
+                errorMessage: safeMessage,
+              },
+            })
+            .catch(() => ({ count: 0 }));
+          if (updated.count > 0) {
+            await this.emitUploadSnapshot(id).catch(() => undefined);
+            this.logger.warn(`Upload ${id} failed due to token encryption configuration`);
+          }
+        }
       } else {
         const rawMessage =
           error instanceof UploadStageError
@@ -1547,8 +2848,10 @@ export class YoutubeService implements OnApplicationBootstrap {
               ? error.safeMessage
               : error instanceof GoogleNetworkError
                 ? error.message
-                : "Upload failed due to an unexpected server error. Retry the upload.";
-        const safeMessage = rawMessage.replace(/\s+/g, " ").trim().slice(0, 500) || "Upload failed";
+                : error instanceof GoogleProtocolError
+                  ? error.message
+                  : "Upload failed due to an unexpected server error. Retry the upload.";
+        const safeMessage = sanitizeUploadErrorMessage(rawMessage);
         if (approvalStamp) {
           const updated = await this.prisma.youTubeUpload
             .updateMany({
