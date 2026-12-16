@@ -572,3 +572,24 @@ limitations and live-Google verification that by instruction was not executed an
 the manual checklist above.
 
 **ACCEPTED WITH LIMITATIONS**
+
+## 21. Phase 10.1 Hardening Addendum
+
+Phase 10.1 production reliability hardening supersedes several limitations recorded earlier in this
+audit (see `docs/phase-10.1-hardening.md`):
+
+- Resumable upload session state (encrypted session URI, approval/account/export binding, confirmed
+offset and last request range) is now persisted and reconciled with Google on API restart. Crashes
+after Google accepts the final chunk recover the video id without uploading a second video; when
+the remote state cannot be proven the upload enters `RECONCILIATION_REQUIRED` and requires explicit
+manual confirmation after checking YouTube Studio.
+- Token encryption now uses a versioned keyring and supports controlled, resumable token rotation
+via `pnpm youtube:rotate-tokens [--dry-run]`, with backward compatibility for legacy `v1` ciphertext.
+- `FAILED` and `CANCELLED` uploads can be edited in safe terminal states. When a YouTube video
+already exists, only thumbnail and playlist can change and the video id is preserved so retries
+never create duplicate videos.
+- The single-process, fresh-approval-after-restart architecture and the live-Google manual checklist
+remain as documented limitations. Phase 11 was not started.
+
+Re-verified quality gates: format:check, lint, typecheck, build, test (43 files / 371 tests) and
+test:e2e (14 tests) all exited 0.
