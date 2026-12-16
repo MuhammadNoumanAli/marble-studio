@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { YouTubeUploadRecord } from "../../lib/types";
 import {
   approvalBlocker,
+  canEditUploadStatus,
+  canReconcileStatus,
   categoryLabel,
   formatTagsInput,
   isCancellableStatus,
@@ -14,6 +16,7 @@ import {
   uploadStatusLabel,
   uploadStatusVariant,
   validateDraftForm,
+  validatePlaylistId,
   type DraftFormValues,
 } from "./youtube-model.js";
 
@@ -238,19 +241,46 @@ describe("youtube model", () => {
       approvalBlocker(uploadRecord({ status: "FAILED", errorMessage: "quota" }), now),
     ).toBeNull();
     expect(approvalBlocker(uploadRecord({ status: "CANCELLED" }), now)).toBeNull();
+    expect(approvalBlocker(uploadRecord({ status: "RECONCILIATION_REQUIRED" }), now)).toMatch(
+      /manual reconciliation/,
+    );
+    expect(
+      approvalBlocker(uploadRecord({ status: "FAILED", youtubeVideoId: "existingVideo" }), now),
+    ).toBeNull();
   });
 
   it("maps statuses, privacy and cancellation helpers", () => {
     expect(uploadStatusLabel("AWAITING_APPROVAL")).toBe("Awaiting approval");
+    expect(uploadStatusLabel("RECONCILIATION_REQUIRED")).toBe("Reconciliation required");
+    expect(uploadStatusVariant("RECONCILIATION_REQUIRED")).toBe("warning");
     expect(uploadStatusVariant("PUBLISHED")).toBe("success");
     expect(uploadStatusVariant("FAILED")).toBe("destructive");
     expect(uploadStageText("UPLOADING", 45)).toMatch(/resumably/);
     expect(uploadStageText("PROCESSING", 96)).toMatch(/Thumbnail set/);
+    expect(uploadStageText("RECONCILIATION_REQUIRED", 0)).toMatch(/YouTube Studio/);
     expect(privacyLabel("private")).toBe("Private");
     expect(categoryLabel("24")).toBe("Entertainment (24)");
     expect(isCancellableStatus("DRAFT")).toBe(true);
     expect(isCancellableStatus("UPLOADING")).toBe(true);
     expect(isCancellableStatus("FAILED")).toBe(false);
+    expect(isCancellableStatus("RECONCILIATION_REQUIRED")).toBe(false);
     expect(isCancellableStatus("PUBLISHED")).toBe(false);
+  });
+
+  it("allows editing only terminal safe statuses and validates playlist updates", () => {
+    expect(canEditUploadStatus("DRAFT")).toBe(true);
+    expect(canEditUploadStatus("FAILED")).toBe(true);
+    expect(canEditUploadStatus("CANCELLED")).toBe(true);
+    expect(canEditUploadStatus("AWAITING_APPROVAL")).toBe(false);
+    expect(canEditUploadStatus("UPLOADING")).toBe(false);
+    expect(canEditUploadStatus("PROCESSING")).toBe(false);
+    expect(canEditUploadStatus("PUBLISHED")).toBe(false);
+    expect(canEditUploadStatus("SCHEDULED")).toBe(false);
+    expect(canEditUploadStatus("RECONCILIATION_REQUIRED")).toBe(false);
+    expect(canReconcileStatus("RECONCILIATION_REQUIRED")).toBe(true);
+    expect(canReconcileStatus("FAILED")).toBe(false);
+    expect(validatePlaylistId(" PL_123-abc ")).toEqual({ value: "PL_123-abc", error: null });
+    expect(validatePlaylistId("   ")).toEqual({ value: null, error: null });
+    expect(validatePlaylistId("bad id!").error).toMatch(/Playlist ID/);
   });
 });

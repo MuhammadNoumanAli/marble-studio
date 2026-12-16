@@ -9,7 +9,7 @@ import {
   cn,
 } from "@marble-studio/ui";
 import { isActiveYoutubeUploadStatus } from "@marble-studio/shared-types";
-import { AlertTriangle, Ban, ExternalLink, ListVideo, Pencil, Upload } from "lucide-react";
+import { AlertTriangle, Ban, ExternalLink, ListVideo, Pencil, Upload, Wrench } from "lucide-react";
 import { API_ORIGIN } from "@/lib/api";
 import { formatBytes, formatDate } from "@/lib/format";
 import type { YouTubeUploadRecord } from "@/lib/types";
@@ -19,6 +19,7 @@ import {
   approvalBlocker,
   canApproveStatus,
   canEditUploadStatus,
+  canReconcileStatus,
   categoryLabel,
   isCancellableStatus,
   privacyLabel,
@@ -36,6 +37,7 @@ interface UploadHistoryProps {
   onEdit: (upload: YouTubeUploadRecord) => void;
   onApprove: (upload: YouTubeUploadRecord) => void;
   onCancel: (upload: YouTubeUploadRecord) => void;
+  onReconcile: (upload: YouTubeUploadRecord) => void;
 }
 
 function resolveApiUrl(url: string | null | undefined): string | null {
@@ -73,6 +75,7 @@ export function UploadHistory({
   onEdit,
   onApprove,
   onCancel,
+  onReconcile,
 }: UploadHistoryProps) {
   return (
     <div className="space-y-3">
@@ -143,6 +146,17 @@ export function UploadHistory({
                     >
                       <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                       {upload.status === "FAILED" ? "Retry upload" : "Approve & upload"}
+                    </Button>
+                  ) : null}
+                  {canReconcileStatus(upload.status) ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => onReconcile(upload)}
+                      data-testid={`upload-reconcile-${upload.id}`}
+                    >
+                      <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
+                      Reconcile manually
                     </Button>
                   ) : null}
                   {isCancellableStatus(upload.status) ? (
@@ -249,6 +263,20 @@ export function UploadHistory({
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span className="break-words">{upload.errorMessage}</span>
                 </div>
+              ) : null}
+
+              {upload.youtubeVideoId && canEditUploadStatus(upload.status) ? (
+                <p
+                  data-testid={`upload-video-locked-${upload.id}`}
+                  className="flex items-start gap-2 text-xs text-warning"
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    YouTube video {upload.youtubeVideoId} already exists. Edit only the thumbnail or
+                    playlist; approving again retries the remaining steps without creating a
+                    duplicate video.
+                  </span>
+                </p>
               ) : null}
 
               {showBlocker ? (

@@ -34,6 +34,7 @@ import { UploadHistory } from "./upload-history";
 import {
   QUOTA_NOTE,
   approvalBlocker,
+  canEditUploadStatus,
   categoryLabel,
   oauthNoticeFromSearch,
   privacyLabel,
@@ -86,6 +87,9 @@ export function YoutubeManagerPage() {
   const [approving, setApproving] = useState(false);
   const [cancelTarget, setCancelTarget] = useState<YouTubeUploadRecord | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [reconcileTarget, setReconcileTarget] = useState<YouTubeUploadRecord | null>(null);
+  const [reconcileConfirmed, setReconcileConfirmed] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const callbackHandled = useRef(false);
   const draftSectionRef = useRef<HTMLDivElement>(null);
@@ -212,7 +216,7 @@ export function YoutubeManagerPage() {
       return;
     }
     const current = uploads.find((entry) => entry.id === editingUpload.id);
-    if (current && current.status !== "DRAFT") {
+    if (current && !canEditUploadStatus(current.status)) {
       setEditingUpload(null);
     }
   }, [uploads, editingUpload]);
@@ -352,6 +356,39 @@ export function YoutubeManagerPage() {
       refreshAll();
     } finally {
       setCancelling(false);
+    }
+  };
+
+  const closeReconcileDialog = (): void => {
+    if (reconciling) {
+      return;
+    }
+    setReconcileTarget(null);
+    setReconcileConfirmed(false);
+    setDialogError(null);
+  };
+
+  const confirmReconcile = async (): Promise<void> => {
+    if (!reconcileTarget || !reconcileConfirmed) {
+      return;
+    }
+    setReconciling(true);
+    setDialogError(null);
+    try {
+      const record = await api.uploads.reconcile(reconcileTarget.id);
+      setUploads((previous) => previous.map((entry) => (entry.id === record.id ? record : entry)));
+      setReconcileTarget(null);
+      setReconcileConfirmed(false);
+      setNotice({
+        kind: "success",
+        text: `"${record.title}" reconciled as not uploaded. Review the draft and approve it again to retry.`,
+      });
+      refreshAll();
+    } catch (error) {
+      setDialogError(errorMessageOf(error, "The upload could not be reconciled"));
+      refreshAll();
+    } finally {
+      setReconciling(false);
     }
   };
 
@@ -497,15 +534,17 @@ export function YoutubeManagerPage() {
                 {editingUpload ? "Edit upload draft" : "Prepare upload draft"}
               </CardTitle>
               {editingUpload ? (
-                <Badge variant="warning">Editing draft</Badge>
+                <Badge variant="warning">
+                  {editingUpload.youtubeVideoId ? "Editing thumbnail & playlist" : "Editing upload"}
+                </Badge>
               ) : (
                 <Badge variant="outline">Draft</Badge>
               )}
             </div>
             <CardDescription>
-              Drafts store metadata, privacy, schedule, playlist and an optional exported thumbnail.
-              The source export is locked while editing. Saving never uploads; only explicit
-              approval starts the upload.
+              {editingUpload?.youtubeVideoId
+                ? "A YouTube video already exists for this upload. Only the thumbnail and playlist can be updated here; approving again retries the remaining steps without creating a duplicate video."
+                : "Drafts store metadata, privacy, schedule, playlist and an optional exported thumbnail. The source export is locked while editing. Saving never uploads; only explicit approval starts the upload."}
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -546,6 +585,11 @@ export function YoutubeManagerPage() {
             onCancel={(upload) => {
               setDialogError(null);
               setCancelTarget(upload);
+            }}
+            onReconcile={(upload) => {
+              setDialogError(null);
+              setReconcileConfirmed(false);
+              setReconcileTarget(upload);
             }}
           />
         </CardContent>
@@ -670,6 +714,69 @@ export function YoutubeManagerPage() {
                 record. A new approval can be started later if needed.
               </p>
             )}
+            {dialogError ? <InlineError>{dialogError}</InlineError> : null}
+          </div>
+        ) : null}
+      </Dialog>
+
+      <Dialog
+        open={reconcileTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            closeReconcileDialog();
+          }
+        }}
+        title="Reconcile upload manually?"
+        description="Only continue after you checked YouTube Studio and confirmed that no video was created or kept for this upload."
+        footer={
+          <>
+            <Button variant="outline" onClick={closeReconcileDialog} disabled={reconciling}>
+              Cancel
+            </Button>
+            <Button
+              onClick={() => void confirmReconcile()}
+              disabled={reconciling || !reconcileConfirmed}
+              data-testid="upload-reconcile-confirm"
+            >
+              {reconciling ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Upload className="h-4 w-4" aria-hidden="true" />
+              )}
+              Mark as not uploaded
+            </Button>
+          </>
+        }
+      >
+        {reconcileTarget ? (
+          <div className="space-y-3 text-sm">
+            <div className="space-y-2 rounded-lg border border-border p-3">
+              <SummaryRow label="Title" value={reconcileTarget.title} />
+              <SummaryRow label="Channel" value={reconcileTarget.account.channelTitle} />
+              <SummaryRow label="Status" value="Reconciliation required" />
+            </div>
+            <p className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                Marble Studio could not determine whether YouTube kept a video for this upload. If a
+                video exists in YouTube Studio, do not retry here: duplicate videos would be
+                created. Marking it as not uploaded only unlocks editing and a fresh approval.
+              </span>
+            </p>
+            <label className="flex items-start gap-2 text-xs text-foreground">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0"
+                checked={reconcileConfirmed}
+                onChange={(event) => setReconcileConfirmed(event.target.checked)}
+                disabled={reconciling}
+                data-testid="upload-reconcile-confirm-checkbox"
+              />
+              <span>
+                I checked YouTube Studio and confirmed that no video was created or kept for this
+                upload.
+              </span>
+            </label>
             {dialogError ? <InlineError>{dialogError}</InlineError> : null}
           </div>
         ) : null}

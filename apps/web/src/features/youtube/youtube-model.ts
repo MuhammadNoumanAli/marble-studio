@@ -121,6 +121,20 @@ export interface ValidatedDraftForm {
 
 const PLAYLIST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
+export function validatePlaylistId(raw: string): { value: string | null; error: string | null } {
+  const playlistId = raw.trim();
+  if (playlistId && !PLAYLIST_ID_PATTERN.test(playlistId)) {
+    return {
+      value: null,
+      error: "Playlist ID may only contain letters, digits, underscores and hyphens (max 64)",
+    };
+  }
+  return { value: playlistId || null, error: null };
+}
+
+export const VIDEO_ALREADY_EXISTS_NOTE =
+  "A YouTube video already exists for this upload. Channel, title, description, tags, category, privacy and schedule are locked to avoid creating a duplicate video; only the thumbnail and playlist can be updated. Create a new upload draft for other changes.";
+
 export function validateDraftForm(
   values: DraftFormValues,
   options: { now?: number } = {},
@@ -150,10 +164,10 @@ export function validateDraftForm(
   if (!(YOUTUBE_CATEGORY_IDS as readonly string[]).includes(values.categoryId)) {
     errors.categoryId = "Choose a YouTube category";
   }
-  const playlistId = values.playlistId.trim();
-  if (playlistId && !PLAYLIST_ID_PATTERN.test(playlistId)) {
-    errors.playlistId =
-      "Playlist ID may only contain letters, digits, underscores and hyphens (max 64)";
+  const playlistValidation = validatePlaylistId(values.playlistId);
+  const playlistId = playlistValidation.value;
+  if (playlistValidation.error) {
+    errors.playlistId = playlistValidation.error;
   }
   const schedule = parseLocalSchedule(values.publishAtLocal);
   if (schedule.error) {
@@ -179,7 +193,7 @@ export function validateDraftForm(
       description: values.description,
       tags: parsedTags.tags,
       categoryId: values.categoryId as YoutubeCategoryId,
-      playlistId: playlistId || null,
+      playlistId,
       privacyStatus: values.privacyStatus,
       publishAt: schedule.iso,
     },
@@ -196,8 +210,14 @@ export function isCancellableStatus(status: string): boolean {
   return status === "DRAFT" || isActiveYoutubeUploadStatus(status);
 }
 
+export const EDITABLE_UPLOAD_STATUSES = ["DRAFT", "FAILED", "CANCELLED"] as const;
+
 export function canEditUploadStatus(status: string): boolean {
-  return status === "DRAFT";
+  return (EDITABLE_UPLOAD_STATUSES as readonly string[]).includes(status);
+}
+
+export function canReconcileStatus(status: string): boolean {
+  return status === "RECONCILIATION_REQUIRED";
 }
 
 export type ApprovableUpload = Pick<
@@ -212,6 +232,9 @@ export function approvalBlocker(record: ApprovableUpload, now = Date.now()): str
     }
     if (record.status === "PUBLISHED" || record.status === "SCHEDULED") {
       return "This upload is already on YouTube.";
+    }
+    if (record.status === "RECONCILIATION_REQUIRED") {
+      return "This upload requires manual reconciliation. Check YouTube Studio before retrying.";
     }
     return "This upload cannot be approved.";
   }
@@ -266,6 +289,8 @@ export function uploadStatusLabel(status: YoutubeUploadStatus | string): string 
       return "Failed";
     case "CANCELLED":
       return "Cancelled";
+    case "RECONCILIATION_REQUIRED":
+      return "Reconciliation required";
     default:
       return status;
   }
@@ -283,6 +308,8 @@ export function uploadStatusVariant(status: string): StatusBadgeVariant {
     case "DRAFT":
       return "outline";
     case "AWAITING_APPROVAL":
+      return "warning";
+    case "RECONCILIATION_REQUIRED":
       return "warning";
     default:
       return "default";
@@ -315,6 +342,8 @@ export function uploadStageText(status: string, progress: number): string {
       return "Upload failed. Review the error and approve again to retry.";
     case "CANCELLED":
       return "Upload cancelled. The record is kept in history.";
+    case "RECONCILIATION_REQUIRED":
+      return "Upload state could not be confirmed after a restart. Check YouTube Studio before reconciling or creating another upload.";
     default:
       return status;
   }

@@ -9,7 +9,7 @@ import {
   YOUTUBE_CATEGORIES,
   type YoutubePrivacyStatus,
 } from "@marble-studio/shared-types";
-import { FileVideo, Image as ImageIcon, Loader2, Save } from "lucide-react";
+import { AlertTriangle, FileVideo, Image as ImageIcon, Loader2, Save } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { API_ORIGIN, api } from "@/lib/api";
@@ -23,10 +23,12 @@ import type {
 import { useApiQuery } from "@/lib/use-api-query";
 import { ErrorBanner } from "../shared/error-banner";
 import {
+  VIDEO_ALREADY_EXISTS_NOTE,
   formatTagsInput,
   parseTagsInput,
   toDateTimeLocalValue,
   validateDraftForm,
+  validatePlaylistId,
   type DraftFormErrors,
 } from "./youtube-model";
 
@@ -83,6 +85,7 @@ export function UploadDraftForm({
   const [projectThumbnails, setProjectThumbnails] = useState<ThumbnailRecord[]>([]);
   const [thumbnailsLoading, setThumbnailsLoading] = useState(false);
   const [thumbnailsError, setThumbnailsError] = useState<string | null>(null);
+  const videoExists = Boolean(editing?.youtubeVideoId);
 
   const exportsQuery = useApiQuery<VideoExportList | null>(
     () => (editing ? Promise.resolve(null) : api.exports.list()),
@@ -179,6 +182,29 @@ export function UploadDraftForm({
   };
 
   const submit = async (): Promise<void> => {
+    if (editing && videoExists) {
+      const playlistValidation = validatePlaylistId(playlistId);
+      setErrors(playlistValidation.error ? { playlistId: playlistValidation.error } : {});
+      if (playlistValidation.error) {
+        return;
+      }
+      setSaving(true);
+      setSubmitError(null);
+      try {
+        const record = await api.uploads.update(editing.id, {
+          thumbnailId: thumbnailId || null,
+          playlistId: playlistValidation.value,
+        });
+        onSaved(record, true);
+      } catch (error) {
+        setSubmitError(
+          error instanceof Error ? error.message : "The upload draft could not be saved",
+        );
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     const validation = validateDraftForm({
       accountId,
       videoExportId: exportId,
@@ -248,6 +274,15 @@ export function UploadDraftForm({
 
   return (
     <form className="space-y-4" onSubmit={handleSubmit} noValidate data-testid="upload-draft-form">
+      {editing && videoExists ? (
+        <div
+          data-testid="upload-video-locked-note"
+          className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning"
+        >
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <p>{VIDEO_ALREADY_EXISTS_NOTE}</p>
+        </div>
+      ) : null}
       <div className="grid gap-3 md:grid-cols-2">
         <label className="block space-y-1 text-xs">
           <span className="text-muted-foreground">YouTube channel</span>
@@ -258,7 +293,7 @@ export function UploadDraftForm({
               setAccountId(event.target.value);
               clearFieldError("accountId");
             }}
-            disabled={accounts.length === 0}
+            disabled={accounts.length === 0 || videoExists}
             className={selectClassName}
           >
             <option value="">
@@ -453,6 +488,7 @@ export function UploadDraftForm({
           }}
           placeholder="Race title shown on YouTube"
           aria-invalid={Boolean(errors.title)}
+          disabled={videoExists}
         />
         <FieldError message={errors.title} />
       </label>
@@ -481,6 +517,7 @@ export function UploadDraftForm({
           placeholder="Video description"
           className="min-h-28"
           aria-invalid={Boolean(errors.description)}
+          disabled={videoExists}
         />
         <FieldError message={errors.description} />
       </label>
@@ -507,6 +544,7 @@ export function UploadDraftForm({
           }}
           placeholder="marble race, physics, 4k"
           aria-invalid={Boolean(errors.tags ?? parsedTags.error)}
+          disabled={videoExists}
         />
         <p className="text-[11px] text-muted-foreground">
           Comma-separated. Up to {YOUTUBE_MAX_TAGS} tags, {YOUTUBE_TAG_MAX_LENGTH} characters each
@@ -526,6 +564,7 @@ export function UploadDraftForm({
               clearFieldError("categoryId");
             }}
             className={selectClassName}
+            disabled={videoExists}
           >
             {YOUTUBE_CATEGORIES.map((category) => (
               <option key={category.id} value={category.id}>
@@ -568,6 +607,7 @@ export function UploadDraftForm({
               }
             }}
             className={selectClassName}
+            disabled={videoExists}
           >
             <option value="private">Private (default)</option>
             <option value="unlisted">Unlisted</option>
@@ -589,7 +629,7 @@ export function UploadDraftForm({
             setPublishAtLocal(event.target.value);
             clearFieldError("publishAt");
           }}
-          disabled={privacyStatus !== "private"}
+          disabled={privacyStatus !== "private" || videoExists}
           className="max-w-sm"
           aria-invalid={Boolean(errors.publishAt)}
         />

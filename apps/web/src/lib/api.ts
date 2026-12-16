@@ -270,6 +270,11 @@ export const api = {
       request<YouTubeUploadRecord>(`/uploads/${encodeURIComponent(id)}/cancel`, {
         method: "POST",
       }),
+    reconcile: (id: string) =>
+      request<YouTubeUploadRecord>(`/uploads/${encodeURIComponent(id)}/reconcile`, {
+        method: "POST",
+        body: JSON.stringify({ confirmNoVideoCreated: true }),
+      }),
   },
   media: {
     uploadGlb: (projectId: string, input: GlbUpload) =>
