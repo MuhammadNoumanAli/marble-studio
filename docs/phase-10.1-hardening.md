@@ -25,7 +25,9 @@ process coordinating uploads) was preserved.
 
 - Approval claims the row from `DRAFT|FAILED|CANCELLED` with a fresh unique `approvedAt`, setting
   `status=AWAITING_APPROVAL`. Any older runner holding a different stamp becomes stale and its
-  conditional writes affect zero rows.
+  conditional writes affect zero rows. The claim is a compare-and-swap on the exact `status` and
+  `approvedAt` observed during validation, so a concurrent cancel or edit cannot be overwritten and
+  a new approval cannot revive a newer state change.
 - Before the resumable session is created, the runner verifies the source export checksum/size and
   records the approval binding (`sessionApprovedAt`, `sessionAccountId`, `sessionChecksum`,
   `sessionTotalBytes`). A crash at this point is recoverable as a clean retry because no bytes were
@@ -84,7 +86,10 @@ process coordinating uploads) was preserved.
   Revoked and empty-token accounts are skipped.
 - `ensureAccessToken` re-encrypts refreshed access tokens under the active key and preserves the
   existing refresh token ciphertext when Google does not return a new one. No token plaintext is
-  logged.
+  logged. Persisting refreshed tokens is guarded (conditional update on `status != REVOKED`) so a
+  refresh that completes after a disconnect never resurrects the account or writes tokens for it.
+  Disconnect aborts active uploads, persists `REVOKED` with cleared tokens locally before awaiting
+  the remote revoke call, and logs a warning if remote revocation fails.
 
 ### D — Editing failed/cancelled uploads
 
@@ -92,15 +97,22 @@ process coordinating uploads) was preserved.
   and `RECONCILIATION_REQUIRED` rows return 409. If `sessionLastRequestEnd` shows an unconfirmed
   final chunk, editing is rejected with guidance to approve again so the API can check YouTube
   first.
-- When no video exists, any editable field (including channel and source export) is allowed after
-  the usual ownership/schedule/thumbnail validation. The row returns to `DRAFT`, clears
-  `approvedAt`, progress and session/stage markers, and requires fresh approval.
+- When no video exists, any editable metadata field (including channel, whose ownership is
+  revalidated) is allowed after the usual schedule/thumbnail validation. The source render export
+  referenced by the upload is immutable and cannot be swapped through the update endpoint. The row
+  returns to `DRAFT`, clears `approvedAt`, progress and session/stage markers, and requires fresh
+  approval.
 - When `youtubeVideoId` is set, attempts to change channel, title, description, tags, category,
   privacy or schedule return 409 naming the locked fields; only thumbnail and playlist changes are
   accepted. Validation rechecks channel ownership, thumbnail/project ownership, export presence,
   and schedule consistency. Changing the thumbnail or playlist clears the corresponding applied
   marker (`thumbnailAppliedChecksum`/`playlistAppliedId`) and returns the row to `DRAFT` with
   `approvedAt` cleared and `youtubeVideoId` preserved.
+- Once a video id exists, approval retries only uncached stages. Before inserting a playlist item,
+  the runner queries YouTube playlist membership (`playlistItems.list` GET) and skips the insert if
+  the video is already in the playlist, so a crash between a successful insert and marker
+  persistence never creates a duplicate playlist item. Thumbnail application is rechecked against
+  `thumbnailAppliedChecksum` and only re-applied when the marker is missing or stale.
 - At approval and runtime, the thumbnail file checksum is validated against the stored export
   checksum; a tampered file fails before any YouTube call and preserves the existing video id, so
   restoring the file and re-approving finishes only the remaining stages without a second upload.
@@ -125,34 +137,54 @@ continue to decrypt through `TOKEN_ENCRYPTION_KEY` until rotated with the CLI.
 
 All tests use the deterministic mock Google server; no real Google request was made.
 
-New/updated regression coverage:
+New/updated regression coverage (all deterministic, isolated temp databases and test keys):
 
-- `apps/api/test/youtube.api.test.ts` — six Phase 10.1 regressions: crash after Google accepted the
-  final chunk before local id persistence (recovers id, no second upload); restart during an
-  incomplete upload (resumes from Google-confirmed offset, encrypted session persisted, no
-  committed bytes re-sent); expired session after restart (discarded, fresh upload succeeds);
-  ambiguous completion requiring explicit reconciliation (idempotent across restarts, approve/edit/
-  cancel blocked, reconcile confirmation required); cancel after the final chunk was accepted
-  (re-queries and finishes without a duplicate); editing failed uploads before and after video
-  creation (locked metadata, checksum revalidation, preserved video id, stage markers, no duplicate
-  thumbnail/playlist/video, channel/playlist/thumbnail updates).
+- `apps/api/test/youtube.api.test.ts` — 15 Phase 10.1 regressions within 28 API tests:
+  - crash before any bytes are sent (no session persisted, recovery is a clean retry, fresh session
+    only after re-approval, exact chunk ranges on the new session);
+  - crash with an unacknowledged chunk (Google-stored chunk confirmed on restart, resume without
+    skipping or duplicating bytes, exact ranges/checksum/single upload);
+  - crash between 308 receipt and offset persistence (resumes from Google's committed offset);
+  - crash after Google accepted the final chunk before local id persistence (recovers id, no second
+    upload);
+  - crash during thumbnail upload (video id preserved, video not re-uploaded, thumbnail re-applied);
+  - crash during playlist insertion (membership pre-check prevents duplicate playlist item);
+  - expired session after restart (discarded, fresh upload succeeds);
+  - ambiguous completion requiring explicit reconciliation (idempotent across restarts,
+    approve/edit/cancel blocked, confirmation required);
+  - cancel after the final chunk was accepted (re-queries and finishes without a duplicate);
+  - echoed resumable session URL in a chunk error and in a recovery status error (sanitized in DB,
+    API responses and logs; encrypted session retained and retry resumes);
+  - disconnect with an in-flight token refresh (account stays `REVOKED` with cleared tokens, upload
+    cancelled, no upload traffic, no token leaks);
+  - cancel racing an approval that is still validating the export (approval returns 409, row stays
+    `CANCELLED`, no Google traffic);
+  - editing failed uploads before and after video creation (locked metadata, checksum revalidation,
+    preserved video id, stage markers, no duplicate thumbnail/playlist/video, channel/playlist/
+    thumbnail updates).
 - `apps/api/test/youtube-rotation.test.ts` — multi-account rotation with legacy/v2/active/empty/
   revoked rows, dry-run reporting, interrupted rotation resume, missing historical key handling,
-  compare-and-swap concurrency race, and no plaintext token leakage.
+  compare-and-swap concurrency race, no plaintext token leakage, root CLI `-- --dry-run` through
+  pnpm (exit 0, no writes, no secret/ciphertext output) and missing-historical-key CLI failure (exit
+  1, safe JSON report, row unchanged).
 - `apps/api/test/youtube-crypto.test.ts` — keyring parsing/validation, active-key encryption,
   context separation between token and upload-session ciphertexts, legacy `v1` compatibility,
   missing/wrong keys and malformed ciphertext errors.
-- `apps/api/test/youtube-client.test.ts` — malformed/out-of-bounds Range headers and completion
-  responses without a video id raise `GoogleProtocolError`/`GoogleCompletionError`.
+- `apps/api/test/youtube-client.test.ts` — malformed/out-of-bounds Range headers, missing completion
+  ids, playlist membership checks (`playlistItems.list` GET) and malformed list responses.
 - `apps/api/test/youtube.migration.test.ts` — fresh migration chain (including the new columns),
   Phase 9 upgrade preservation and an existing Phase 10 database upgraded via
-  `prisma migrate resolve`/`migrate deploy` with legacy rows and ciphertext preserved.
+  `prisma migrate resolve`/`migrate deploy` with legacy rows and ciphertext preserved (each test has
+  a 90 s timeout to avoid false timeouts on the low-power target machine).
 - `apps/web/src/features/youtube/youtube-model.test.ts` — reconciliation status labels/blocker,
   editable statuses, playlist validation and video-exists approval behavior.
-- Existing Phase 9 determinism/thumbnail tests, all Phase 10 API/audit tests, OAuth state tests
-  and Playwright E2E workflows remain green.
+- `tests/e2e/youtube.spec.ts` — full browser workflow with the mock Google server (PKCE connect,
+  approval gate, thumbnail, reauth, disconnect).
+- Existing Phase 9 determinism/thumbnail tests, all Phase 10 API/audit tests, OAuth state tests,
+  realtime credential-field tests and Playwright E2E workflows remain green.
 
-Quality gates run with real exit codes (all commands from the repository root):
+Quality gates re-run after the independent Phase 10.1 audit with real exit codes (all commands from
+the repository root; output captured without pipes and the process exit status read directly):
 
 | Gate | Result | Exit code |
 | --- | --- | --- |
@@ -160,8 +192,8 @@ Quality gates run with real exit codes (all commands from the repository root):
 | `pnpm lint` | passed | 0 |
 | `pnpm typecheck` | passed | 0 |
 | `pnpm build` | passed | 0 |
-| `pnpm test` | 43 files, 371 tests passed | 0 |
-| `pnpm test:e2e` | 14 Playwright tests passed (3.6m) | 0 |
+| `pnpm test` | 43 files, 383 tests passed (0 skipped, 0 failed; 277.98s) | 0 |
+| `pnpm test:e2e` | 14 Playwright tests passed (0 skipped, 0 failed; 3.6m) | 0 |
 
 Migration results: fresh database applied all 7 migrations including
 `20261216090000_phase10_1_upload_recovery`; existing Phase 9 upgrade test passed; existing Phase 10
@@ -194,10 +226,14 @@ published video rows while adding the new nullable columns.
 - Metadata that cannot be changed after video creation (channel, title, description, tags,
   category, privacy, schedule) requires creating a new upload draft. Video deletion/update on
   YouTube is intentionally out of scope.
+- The playlist idempotency pre-check calls YouTube Data API `playlistItems.list` (GET) before
+  inserting. This path is covered by the deterministic mock server and unit/API tests but has not
+  been exercised against live Google; the manual checklist in `docs/phase-10-audit.md` §18 covers
+  playlist application on a disposable channel.
 - Live Google API verification against a real test channel (OAuth consent, private upload,
-  thumbnail/playlist, reconciliation of a genuine interrupted upload) remains a manual checklist
-  item because real Google calls were prohibited. The deterministic mock server exercises the
-  protocol paths.
+  thumbnail/playlist and playlist membership query, reconciliation of a genuine interrupted upload)
+  remains a manual checklist item because real Google calls were prohibited. The deterministic mock
+  server exercises the protocol paths.
 
 ## 6. Manual steps still required
 
@@ -218,7 +254,9 @@ published video rows while adding the new nullable columns.
 
 ## 7. Status
 
-Phase 10.1 hardening is complete within the requested scope. All required regression scenarios and
-quality gates pass with real exit codes. **ACCEPTED WITH LIMITATIONS** (single-process restart
-semantics, explicit manual reconciliation when remote state is unprovable, and live Google
-verification deferred as instructed).
+Phase 10.1 hardening is complete within the requested scope. The independent final audit
+(`docs/phase-10.1-final-audit.md`) re-verified every hardening claim, fixed four confirmed defects
+with regression tests, and all required regression scenarios and quality gates pass with real exit
+codes. **ACCEPTED WITH LIMITATIONS** (single-process restart semantics, explicit manual
+reconciliation when remote state is unprovable, and live Google verification deferred as
+instructed).

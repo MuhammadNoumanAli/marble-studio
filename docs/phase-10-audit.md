@@ -584,12 +584,19 @@ after Google accepts the final chunk recover the video id without uploading a se
 the remote state cannot be proven the upload enters `RECONCILIATION_REQUIRED` and requires explicit
 manual confirmation after checking YouTube Studio.
 - Token encryption now uses a versioned keyring and supports controlled, resumable token rotation
-via `pnpm youtube:rotate-tokens [--dry-run]`, with backward compatibility for legacy `v1` ciphertext.
+via `pnpm youtube:rotate-tokens [--dry-run]` (including `pnpm youtube:rotate-tokens -- --dry-run`),
+with backward compatibility for legacy `v1` ciphertext.
 - `FAILED` and `CANCELLED` uploads can be edited in safe terminal states. When a YouTube video
 already exists, only thumbnail and playlist can change and the video id is preserved so retries
-never create duplicate videos.
+never create duplicate videos. Playlist application checks membership before inserting so crash
+recovery never duplicates a playlist item.
+- The independent final audit (`docs/phase-10.1-final-audit.md`) re-verified these claims and fixed
+four confirmed defects with regression tests: rotation CLI handling of the pnpm `--` separator,
+approval compare-and-swap bound to exact `(status, approvedAt)`, guarded token-refresh persistence
+plus local-first disconnect revocation, and the playlist membership pre-check. The source render
+export is immutable in update requests.
 - The single-process, fresh-approval-after-restart architecture and the live-Google manual checklist
 remain as documented limitations. Phase 11 was not started.
 
-Re-verified quality gates: format:check, lint, typecheck, build, test (43 files / 371 tests) and
-test:e2e (14 tests) all exited 0.
+Re-verified quality gates after the final audit: format:check, lint, typecheck, build, test (43
+files / 383 tests) and test:e2e (14 tests) all exited 0 with no skipped or failed tests.
