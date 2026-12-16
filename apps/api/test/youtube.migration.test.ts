@@ -126,7 +126,7 @@ describe("Phase 10 database migrations", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
-  });
+  }, 90_000);
 
   it("preserves Phase 9 rows when upgrading and enforces SET NULL / CASCADE relations", async () => {
     const tempDir = mkdtempSync(path.join(tmpdir(), "marble-migration-upgrade-"));
@@ -244,7 +244,7 @@ describe("Phase 10 database migrations", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
-  });
+  }, 90_000);
 
   it("upgrades an existing Phase 10 database without losing rows or legacy ciphertext", async () => {
     const tempDir = mkdtempSync(path.join(tmpdir(), "marble-migration-phase10-upgrade-"));

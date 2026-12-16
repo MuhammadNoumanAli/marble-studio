@@ -8,6 +8,10 @@ function parseArgs(argv: string[]): { dryRun: boolean; batchSize?: number } {
   let dryRun = false;
   let batchSize: number | undefined;
   for (const arg of argv) {
+    if (arg === "--") {
+      // pnpm forwards the separator used as `pnpm youtube:rotate-tokens -- --dry-run`.
+      continue;
+    }
     if (arg === "--dry-run") {
       dryRun = true;
     } else if (arg.startsWith("--batch-size=")) {

@@ -957,6 +957,9 @@ export class YoutubeService implements OnApplicationBootstrap {
       }
     }
 
+    // Capture the token to revoke, then revoke locally first so no concurrent
+    // approval, token refresh or runner can use the account while the remote
+    // revocation is in flight.
     let revokeTarget: string | null = null;
     try {
       const keyring = this.buildKeyring();
@@ -970,12 +973,6 @@ export class YoutubeService implements OnApplicationBootstrap {
         `Could not decrypt tokens for account ${id} during disconnect; skipping remote revoke`,
       );
     }
-    if (revokeTarget) {
-      const revoked = await this.client.revokeToken(revokeTarget);
-      if (!revoked) {
-        this.logger.warn(`Google token revocation for account ${id} did not succeed`);
-      }
-    }
 
     await this.prisma.youTubeAccount.update({
       where: { id },
@@ -986,6 +983,14 @@ export class YoutubeService implements OnApplicationBootstrap {
         tokenExpiresAt: new Date(0),
       },
     });
+
+    if (revokeTarget) {
+      const revoked = await this.client.revokeToken(revokeTarget);
+      if (!revoked) {
+        this.logger.warn(`Google token revocation for account ${id} did not succeed`);
+      }
+    }
+
     const account = await this.prisma.youTubeAccount.findUniqueOrThrow({
       where: { id },
       select: accountSelect,
@@ -1620,7 +1625,10 @@ export class YoutubeService implements OnApplicationBootstrap {
     // a late runner from an earlier approval cannot overwrite a newer attempt.
     const approvedAt = new Date(Math.max(Date.now(), (existing.approvedAt?.getTime() ?? 0) + 1));
     const claimed = await this.prisma.youTubeUpload.updateMany({
-      where: { id, status: { in: ["DRAFT", "FAILED", "CANCELLED"] } },
+      // Bind the transition to the exact state that was validated above so a
+      // concurrent cancel/edit cannot be overwritten by this approval, and an
+      // approval cannot revive a newer state change.
+      where: { id, status: existing.status, approvedAt: existing.approvedAt },
       data: {
         status: "AWAITING_APPROVAL",
         approvedAt,
@@ -1850,10 +1858,15 @@ export class YoutubeService implements OnApplicationBootstrap {
     }
     const tokenExpiresAt = new Date(Date.now() + tokens.expiresInSec * 1000);
     const scopes = tokens.scopes.length > 0 ? tokens.scopes.join(" ") : account.scopes;
-    await this.prisma.youTubeAccount.update({
-      where: { id: accountId },
+    // Guard against a refresh that finishes after the account was disconnected:
+    // never resurrect a REVOKED account or persist tokens for it.
+    const updated = await this.prisma.youTubeAccount.updateMany({
+      where: { id: accountId, status: { not: "REVOKED" } },
       data: { accessTokenEnc, refreshTokenEnc, tokenExpiresAt, scopes, status: "CONNECTED" },
     });
+    if (updated.count === 0) {
+      throw new UploadStageError("The YouTube account is disconnected.");
+    }
     return tokens.accessToken;
   }
 
@@ -2705,9 +2718,19 @@ export class YoutubeService implements OnApplicationBootstrap {
       if (row.playlistId && row.playlistAppliedId !== row.playlistId) {
         const playlistId = row.playlistId;
         await this.withTransientRetry("Adding the video to the playlist", controller, () =>
-          this.withAccessToken(row.accountId, (accessToken) =>
-            this.client.insertPlaylistItem({ accessToken, playlistId, videoId }),
-          ),
+          this.withAccessToken(row.accountId, async (accessToken) => {
+            // A crash or timeout can happen after YouTube inserted the item but
+            // before the marker was persisted. Check first so recovery never
+            // inserts the same video into the playlist twice.
+            const alreadyAdded = await this.client.playlistContainsVideo({
+              accessToken,
+              playlistId,
+              videoId,
+            });
+            if (!alreadyAdded) {
+              await this.client.insertPlaylistItem({ accessToken, playlistId, videoId });
+            }
+          }),
         );
         progress = Math.max(progress, 98);
         await this.persistAndEmit({

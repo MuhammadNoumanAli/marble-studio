@@ -1,5 +1,5 @@
 import { execSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,11 +16,14 @@ import { rotateYouTubeTokens } from "../src/modules/youtube/token-rotation.js";
 
 const testDirectory = path.dirname(fileURLToPath(import.meta.url));
 const apiRoot = path.resolve(testDirectory, "..");
+const repoRoot = path.resolve(apiRoot, "..", "..");
 const OLD_KEY = Buffer.alloc(32, 0x11);
 const NEW_KEY = Buffer.alloc(32, 0x22);
 const THIRD_KEY = Buffer.alloc(32, 0x33);
 
 let tempDir: string;
+let databaseUrl: string;
+let emptyEnvPath: string;
 let dbClient: PrismaClient;
 
 function sqliteUrl(filePath: string): string {
@@ -61,13 +64,64 @@ async function accountRow(id: string) {
   });
 }
 
+function cliEnv(keys: string, activeKeyId: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    DATABASE_URL: databaseUrl,
+    TOKEN_ENCRYPTION_KEYS: keys,
+    TOKEN_ENCRYPTION_ACTIVE_KEY_ID: activeKeyId,
+    DOTENV_CONFIG_PATH: emptyEnvPath,
+    DOTENV_CONFIG_QUIET: "true",
+  };
+  delete env.TOKEN_ENCRYPTION_KEY;
+  return env;
+}
+
+function runRotationCli(
+  args: string,
+  env: NodeJS.ProcessEnv,
+): { status: number; stdout: string; stderr: string } {
+  try {
+    const stdout = execSync(`pnpm youtube:rotate-tokens ${args}`.trim(), {
+      cwd: repoRoot,
+      env,
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+    return { status: 0, stdout, stderr: "" };
+  } catch (error) {
+    const failure = error as {
+      status?: number | null;
+      stdout?: string | Buffer;
+      stderr?: string | Buffer;
+    };
+    return {
+      status: typeof failure.status === "number" ? failure.status : 1,
+      stdout: String(failure.stdout ?? ""),
+      stderr: String(failure.stderr ?? ""),
+    };
+  }
+}
+
+function parseReport(stdout: string): Record<string, unknown> {
+  const start = stdout.indexOf("{");
+  const end = stdout.lastIndexOf("}");
+  if (start < 0 || end <= start) {
+    throw new Error(`CLI output did not contain a JSON report: ${stdout}`);
+  }
+  return JSON.parse(stdout.slice(start, end + 1)) as Record<string, unknown>;
+}
+
 beforeAll(async () => {
   tempDir = mkdtempSync(path.join(tmpdir(), "marble-token-rotation-"));
   const dbPath = path.join(tempDir, "rotation.db");
-  const env = { ...process.env, DATABASE_URL: sqliteUrl(dbPath) };
+  databaseUrl = sqliteUrl(dbPath);
+  emptyEnvPath = path.join(tempDir, "empty.env");
+  writeFileSync(emptyEnvPath, "", "utf8");
+  const env = { ...process.env, DATABASE_URL: databaseUrl };
   execSync("pnpm exec prisma migrate deploy", { cwd: apiRoot, env, stdio: "pipe" });
   dbClient = new PrismaClient({
-    adapter: new PrismaBetterSqlite3({ url: sqliteUrl(dbPath) }),
+    adapter: new PrismaBetterSqlite3({ url: databaseUrl }),
   });
   await dbClient.$connect();
 });
@@ -377,4 +431,108 @@ describe("YouTube token encryption-key rotation", () => {
     expect(decryptWithKeyring(row.accessTokenEnc, activeRing)).toBe("replacement-access");
     expect(decryptWithKeyring(row.refreshTokenEnc, activeRing)).toBe("replacement-refresh");
   });
+
+  it("runs the root rotation CLI with --dry-run through pnpm without writing or leaking secrets", async () => {
+    const newRing = keyring("new");
+    await createAccount(
+      "cli-legacy",
+      encryptToken("cli-legacy-access", OLD_KEY),
+      encryptToken("cli-legacy-refresh", OLD_KEY),
+    );
+    await createAccount(
+      "cli-active",
+      encryptWithKeyring("cli-active-access", newRing),
+      encryptWithKeyring("cli-active-refresh", newRing),
+    );
+    const beforeLegacy = await accountRow("cli-legacy");
+    const beforeActive = await accountRow("cli-active");
+    const env = cliEnv(
+      `default:${OLD_KEY.toString("base64")},new:${NEW_KEY.toString("base64")}`,
+      "new",
+    );
+
+    const dryRun = runRotationCli("-- --dry-run", env);
+    expect(dryRun.status, dryRun.stderr).toBe(0);
+    const dryReport = parseReport(dryRun.stdout);
+    expect(dryReport).toMatchObject({
+      dryRun: true,
+      activeKeyId: "new",
+      scanned: 2,
+      eligible: 2,
+      alreadyActive: 1,
+      rotated: 0,
+      wouldRotate: 1,
+      failed: 0,
+    });
+    const dryOutput = dryRun.stdout + dryRun.stderr;
+    expect(dryOutput).not.toContain("cli-legacy-access");
+    expect(dryOutput).not.toContain("cli-legacy-refresh");
+    expect(dryOutput).not.toContain(beforeLegacy.accessTokenEnc);
+    expect(dryOutput).not.toContain(OLD_KEY.toString("base64"));
+    expect(dryOutput).not.toContain(NEW_KEY.toString("base64"));
+    expect(await accountRow("cli-legacy")).toMatchObject({
+      accessTokenEnc: beforeLegacy.accessTokenEnc,
+      refreshTokenEnc: beforeLegacy.refreshTokenEnc,
+    });
+    expect(await accountRow("cli-active")).toMatchObject({
+      accessTokenEnc: beforeActive.accessTokenEnc,
+      refreshTokenEnc: beforeActive.refreshTokenEnc,
+    });
+
+    const rotated = runRotationCli("", env);
+    expect(rotated.status, rotated.stderr).toBe(0);
+    const report = parseReport(rotated.stdout);
+    expect(report).toMatchObject({
+      dryRun: false,
+      activeKeyId: "new",
+      scanned: 2,
+      eligible: 2,
+      alreadyActive: 1,
+      rotated: 1,
+      failed: 0,
+    });
+    const afterLegacy = await accountRow("cli-legacy");
+    expect(afterLegacy.accessTokenEnc.startsWith("v2:new:")).toBe(true);
+    expect(afterLegacy.refreshTokenEnc.startsWith("v2:new:")).toBe(true);
+    expect(decryptWithKeyring(afterLegacy.accessTokenEnc, newRing)).toBe("cli-legacy-access");
+    expect(decryptWithKeyring(afterLegacy.refreshTokenEnc, newRing)).toBe("cli-legacy-refresh");
+  }, 60_000);
+
+  it("fails the rotation CLI safely when a historical key is missing and reports without secrets", async () => {
+    const oldRing = keyring("default");
+    await createAccount(
+      "cli-missing-old",
+      encryptWithKeyring("old-secret-access", oldRing),
+      encryptWithKeyring("old-secret-refresh", oldRing),
+    );
+    const before = await accountRow("cli-missing-old");
+    const env = cliEnv(`new:${NEW_KEY.toString("base64")}`, "new");
+    const result = runRotationCli("", env);
+    expect(result.status).toBe(1);
+    const output = result.stdout + result.stderr;
+    expect(output).not.toContain("old-secret-access");
+    expect(output).not.toContain("old-secret-refresh");
+    expect(output).not.toContain(before.accessTokenEnc);
+    expect(output).not.toContain(before.refreshTokenEnc);
+    expect(output).not.toContain(NEW_KEY.toString("base64"));
+    const report = parseReport(result.stdout);
+    expect(report).toMatchObject({
+      dryRun: false,
+      activeKeyId: "new",
+      scanned: 1,
+      eligible: 1,
+      rotated: 0,
+      failed: 1,
+    });
+    const failures = report.failures as Array<{ accountId: string; reason: string }>;
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.accountId).toBe("cli-missing-old");
+    expect(failures[0]?.reason).toMatch(/key "default".*not configured/i);
+    const after = await accountRow("cli-missing-old");
+    expect(after).toMatchObject({
+      accessTokenEnc: before.accessTokenEnc,
+      refreshTokenEnc: before.refreshTokenEnc,
+      status: "CONNECTED",
+    });
+  }, 60_000);
 });

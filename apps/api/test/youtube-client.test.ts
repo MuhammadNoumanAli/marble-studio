@@ -244,4 +244,88 @@ describe("GoogleYoutubeClient resumable protocol handling", () => {
     expect((error as GoogleApiError).retryable).toBe(true);
     expect((error as GoogleApiError).category).toBe("rate_limit");
   });
+
+  it("checks playlist membership and rejects malformed list responses", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient();
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              snippet: {
+                playlistId: "PL_1",
+                resourceId: { kind: "youtube#video", videoId: "vid-1" },
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    expect(
+      await client.playlistContainsVideo({
+        accessToken: "access-token",
+        playlistId: "PL_1",
+        videoId: "vid-1",
+      }),
+    ).toBe(true);
+    const [requestUrl, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const parsed = new URL(requestUrl);
+    expect(parsed.origin).toBe("https://api.example.test");
+    expect(parsed.pathname).toBe("/youtube/v3/playlistItems");
+    expect(parsed.searchParams.get("part")).toBe("snippet");
+    expect(parsed.searchParams.get("playlistId")).toBe("PL_1");
+    expect(parsed.searchParams.get("videoId")).toBe("vid-1");
+    expect(init.method).toBe("GET");
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer access-token");
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ items: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    expect(
+      await client.playlistContainsVideo({
+        accessToken: "access-token",
+        playlistId: "PL_1",
+        videoId: "vid-1",
+      }),
+    ).toBe(false);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ items: "not-an-array" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await expect(
+      client.playlistContainsVideo({
+        accessToken: "access-token",
+        playlistId: "PL_1",
+        videoId: "vid-1",
+      }),
+    ).rejects.toThrow(GoogleProtocolError);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { message: "Forbidden", errors: [{ reason: "forbidden" }] },
+        }),
+        { status: 403 },
+      ),
+    );
+    const error = await client
+      .playlistContainsVideo({
+        accessToken: "access-token",
+        playlistId: "PL_1",
+        videoId: "vid-1",
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(GoogleApiError);
+    expect((error as GoogleApiError).retryable).toBe(false);
+  });
 });

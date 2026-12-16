@@ -39,6 +39,20 @@ export interface MockGoogleConfig {
   uploadDelayMs: number;
   /** Delay after storing/completing a chunk before the response is written. */
   completeResponseDelayMs: number;
+  /** Delay after creating a resumable session before returning its Location. */
+  initResponseDelayMs: number;
+  /** Delay after storing a non-final chunk before returning 308. */
+  chunkResponseDelayMs: number;
+  /** Zero-based stored-chunk index that chunkResponseDelayMs applies to; null = any. */
+  chunkResponseDelayAt: number | null;
+  /** Delay after storing a thumbnail before responding. */
+  thumbnailResponseDelayMs: number;
+  /** Delay after inserting a playlist item before responding. */
+  playlistResponseDelayMs: number;
+  /** Delay after validating a refresh token before returning new tokens. */
+  refreshDelayMs: number;
+  /** Echo the resumable session URL in a non-retryable error once. */
+  echoSessionUrlOnce: "chunk" | "status" | null;
   /** Fault the next resumable upload status query once without mutating the session. */
   statusQueryFailureOnce: "server" | "notFound" | "malformedRange" | "completionNoId" | null;
   thumbnailFailure: "quota" | "serverOnce" | "forbidden" | null;
@@ -92,6 +106,7 @@ export interface MockGoogleState {
     checksum: string;
   }>;
   playlistItems: Array<{ playlistId: string; videoId: string; kind: string }>;
+  playlistListQueries: number;
   issuedAccessTokens: string[];
   issuedRefreshTokens: string[];
 }
@@ -161,6 +176,13 @@ export function defaultMockGoogleConfig(): MockGoogleConfig {
     invalidSessionLocationOnce: false,
     uploadDelayMs: 0,
     completeResponseDelayMs: 0,
+    initResponseDelayMs: 0,
+    chunkResponseDelayMs: 0,
+    chunkResponseDelayAt: null,
+    thumbnailResponseDelayMs: 0,
+    playlistResponseDelayMs: 0,
+    refreshDelayMs: 0,
+    echoSessionUrlOnce: null,
     statusQueryFailureOnce: null,
     thumbnailFailure: null,
     playlistFailure: null,
@@ -183,6 +205,7 @@ function emptyState(): MockGoogleState {
     statusQueries: 0,
     thumbnails: [],
     playlistItems: [],
+    playlistListQueries: 0,
     issuedAccessTokens: [],
     issuedRefreshTokens: [],
   };
@@ -295,6 +318,13 @@ export async function startMockGoogle(options?: {
     config.invalidSessionLocationOnce = false;
     config.uploadDelayMs = 0;
     config.completeResponseDelayMs = 0;
+    config.initResponseDelayMs = 0;
+    config.chunkResponseDelayMs = 0;
+    config.chunkResponseDelayAt = null;
+    config.thumbnailResponseDelayMs = 0;
+    config.playlistResponseDelayMs = 0;
+    config.refreshDelayMs = 0;
+    config.echoSessionUrlOnce = null;
     config.statusQueryFailureOnce = null;
     config.thumbnailFailure = null;
     config.playlistFailure = null;
@@ -477,6 +507,12 @@ export async function startMockGoogle(options?: {
       if (config.rotateRefreshToken) {
         stored.revoked = true;
       }
+      if (config.refreshDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, config.refreshDelayMs));
+        if (res.destroyed || req.socket.destroyed) {
+          return;
+        }
+      }
       const payload = issueTokens({
         scope:
           "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube",
@@ -647,6 +683,12 @@ export async function startMockGoogle(options?: {
         config.invalidSessionLocationOnce = false;
         location = "http://[invalid-session";
       }
+      if (config.initResponseDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, config.initResponseDelayMs));
+        if (res.destroyed || req.socket.destroyed) {
+          return;
+        }
+      }
       sendEmpty(res, 200, { Location: location, "Content-Length": "0" });
       return;
     }
@@ -678,6 +720,19 @@ export async function startMockGoogle(options?: {
       const statusMatch = /^bytes \*\/(\d+)$/.exec(contentRange);
       if (statusMatch) {
         state.statusQueries += 1;
+        if (config.echoSessionUrlOnce === "status") {
+          config.echoSessionUrlOnce = null;
+          sendJson(
+            res,
+            403,
+            googleErrorPayload(
+              403,
+              `Upload session rejected: ${baseUrl}/upload/youtube/v3/videos?uploadType=resumable&uploadId=${encodeURIComponent(uploadId)}`,
+              "forbidden",
+            ),
+          );
+          return;
+        }
         if (config.statusQueryFailureOnce) {
           const failure = config.statusQueryFailureOnce;
           config.statusQueryFailureOnce = null;
@@ -735,6 +790,19 @@ export async function startMockGoogle(options?: {
       if (start < session.received) {
         // Duplicate retransmission: report the current offset instead of appending.
         sendEmpty(res, 308, { Range: `bytes=0-${session.received - 1}` });
+        return;
+      }
+      if (config.echoSessionUrlOnce === "chunk") {
+        config.echoSessionUrlOnce = null;
+        sendJson(
+          res,
+          403,
+          googleErrorPayload(
+            403,
+            `Upload session rejected: ${baseUrl}/upload/youtube/v3/videos?uploadType=resumable&uploadId=${encodeURIComponent(uploadId)}`,
+            "forbidden",
+          ),
+        );
         return;
       }
       if (config.returnNoRangeOnce) {
@@ -819,6 +887,16 @@ export async function startMockGoogle(options?: {
         });
         return;
       }
+      const chunkIndex = session.storedChunks - 1;
+      if (
+        config.chunkResponseDelayMs > 0 &&
+        (config.chunkResponseDelayAt === null || config.chunkResponseDelayAt === chunkIndex)
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, config.chunkResponseDelayMs));
+        if (res.destroyed || req.socket.destroyed) {
+          return;
+        }
+      }
       sendEmpty(res, 308, { Range: `bytes=0-${session.received - 1}` });
       return;
     }
@@ -863,6 +941,12 @@ export async function startMockGoogle(options?: {
       bytes: body.length,
       checksum: sha256Hex(body),
     });
+    if (config.thumbnailResponseDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, config.thumbnailResponseDelayMs));
+      if (res.destroyed || req.socket.destroyed) {
+        return;
+      }
+    }
     sendJson(res, 200, {
       items: [
         {
@@ -876,9 +960,9 @@ export async function startMockGoogle(options?: {
   async function playlistItemsEndpoint(
     req: IncomingMessage,
     res: ServerResponse,
-    _url: URL,
+    url: URL,
   ): Promise<void> {
-    if (req.method !== "POST") {
+    if (req.method !== "POST" && req.method !== "GET") {
       sendJson(res, 405, googleErrorPayload(405, "Method not allowed"));
       return;
     }
@@ -887,6 +971,29 @@ export async function startMockGoogle(options?: {
     }
     if (config.quotaExceeded || config.playlistFailure === "quota") {
       sendQuotaExceeded(res);
+      return;
+    }
+    if (req.method === "GET") {
+      const part = url.searchParams.get("part");
+      const playlistId = url.searchParams.get("playlistId");
+      const videoId = url.searchParams.get("videoId");
+      if (part !== "snippet" || !playlistId || !videoId) {
+        sendJson(res, 400, googleErrorPayload(400, "Invalid playlist list query", "invalid"));
+        return;
+      }
+      const matches = state.playlistItems
+        .map((item, index) => ({ item, index }))
+        .filter(({ item }) => item.playlistId === playlistId && item.videoId === videoId);
+      state.playlistListQueries = (state.playlistListQueries ?? 0) + 1;
+      sendJson(res, 200, {
+        items: matches.map(({ item, index }) => ({
+          id: `mock-playlist-item-${index + 1}`,
+          snippet: {
+            playlistId: item.playlistId,
+            resourceId: { kind: item.kind, videoId: item.videoId },
+          },
+        })),
+      });
       return;
     }
     const bodyText = await readText(req);
@@ -920,6 +1027,12 @@ export async function startMockGoogle(options?: {
       return;
     }
     state.playlistItems.push({ playlistId, videoId, kind });
+    if (config.playlistResponseDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, config.playlistResponseDelayMs));
+      if (res.destroyed || req.socket.destroyed) {
+        return;
+      }
+    }
     sendJson(res, 200, {
       id: `mock-playlist-item-${state.playlistItems.length}`,
       snippet: {

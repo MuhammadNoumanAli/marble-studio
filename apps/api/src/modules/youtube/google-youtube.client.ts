@@ -385,6 +385,59 @@ export class GoogleYoutubeClient {
     await response.arrayBuffer().catch(() => undefined);
   }
 
+  async playlistContainsVideo(input: {
+    accessToken: string;
+    playlistId: string;
+    videoId: string;
+  }): Promise<boolean> {
+    const params = new URLSearchParams({
+      part: "snippet",
+      playlistId: input.playlistId,
+      videoId: input.videoId,
+    });
+    const response = await this.request(`${this.apiBase}/playlistItems?${params.toString()}`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`,
+        Accept: "application/json",
+      },
+    });
+    if (!response.ok) {
+      throw new GoogleApiError(response.status, await safeText(response));
+    }
+    const text = await safeText(response);
+    let payload: unknown;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      throw new GoogleProtocolError("YouTube returned an invalid playlist item list response.");
+    }
+    if (typeof payload !== "object" || payload === null) {
+      throw new GoogleProtocolError("YouTube returned an invalid playlist item list response.");
+    }
+    const items = (payload as { items?: unknown }).items;
+    if (!Array.isArray(items)) {
+      throw new GoogleProtocolError("YouTube returned an invalid playlist item list response.");
+    }
+    return items.some((item) => {
+      if (typeof item !== "object" || item === null) {
+        return false;
+      }
+      const snippet = (item as { snippet?: unknown }).snippet;
+      if (typeof snippet !== "object" || snippet === null) {
+        return false;
+      }
+      const record = snippet as {
+        playlistId?: unknown;
+        resourceId?: { videoId?: unknown } | null;
+      };
+      const matchesVideo = record.resourceId?.videoId === input.videoId;
+      const matchesPlaylist =
+        record.playlistId === undefined || record.playlistId === input.playlistId;
+      return matchesVideo && matchesPlaylist;
+    });
+  }
+
   private async parseChunkResponse(
     response: Response,
     fallbackNextOffset: number,
